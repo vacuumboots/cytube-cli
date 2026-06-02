@@ -1,5 +1,6 @@
 """Socket.IO chat client — connects to a cytu.be room and handles messages."""
 
+import getpass
 import select
 import sys
 import termios
@@ -35,6 +36,7 @@ class ChatClient:
         hide_usercount=False,
         no_motd=False,
         log_file=None,
+        require_auth=False,
     ):
         self.channel = channel
         self.server = server
@@ -44,9 +46,11 @@ class ChatClient:
         self.hide_usercount = hide_usercount
         self.no_motd = no_motd
         self.log_file_path = log_file
+        self.require_auth = require_auth
         self.logged_in = False
         self.running = True
         self.auth_cookie = None
+        self.auth_failure_reason: str | None = None
         self._input_buffer: list[str] = []
         self._users: set[str] = set()  # track who's in the room
         self._logfile = None
@@ -200,6 +204,29 @@ class ChatClient:
         sys.stdout.write(f"\r\x1b[K{C.D}> {C.R}{buffer}")
         sys.stdout.flush()
 
+    def _prompt_login_retry(self) -> bool:
+        """Offer an interactive retry with a new password after auth failure."""
+        if not sys.stdin.isatty():
+            return False
+        try:
+            answer = input(
+                f"{C.BYEL}Retry login with a different password? [y/N]: {C.R}"
+            ).strip().lower()
+            if answer not in {"y", "yes"}:
+                return False
+            new_password = getpass.getpass("Password: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return False
+
+        if not new_password:
+            line = f"{C.BYEL}Empty password entered; staying in guest mode.{C.R}"
+            print(line)
+            self._log_line(line)
+            return False
+
+        self.password = new_password
+        return True
+
     # ── Sending ───────────────────────────────────────────────────
 
     def send(self, text: str) -> None:
@@ -264,7 +291,15 @@ class ChatClient:
             sys.stdout.write(f"{C.D}> {C.R}")
             sys.stdout.flush()
         else:
-            line = f"{C.D}(guest, read-only)  Use --login NAME to send messages{C.R}"
+            if self.auth_failure_reason:
+                line = (
+                    f"{C.BRED}READ-ONLY MODE:{C.R} "
+                    f"{C.BYEL}{self.auth_failure_reason}{C.R}"
+                )
+            else:
+                line = (
+                    f"{C.D}(guest, read-only)  Use --login NAME to send messages{C.R}"
+                )
             print(line)
             self._log_line(line)
 
@@ -329,22 +364,53 @@ class ChatClient:
         """Connect, authenticate via HTTP, and run input loop with auto-reconnect."""
         self._open_log()
 
-        if self.username and self.password:
-            line = f"{C.D}Logging in as {self.username}...{C.R}"
-            print(line, end="", flush=True)
-            self._log_line(line.rstrip())
-            self.auth_cookie = cytube_http_login(
-                self.username, self.password, self.server
+        if self.username and not self.password:
+            self.auth_failure_reason = (
+                f"Login requested for '{self.username}', but no password was provided."
             )
-            if self.auth_cookie:
-                line = f" {C.GRN}authenticated{C.R}"
-                print(line)
-                self._log_line(line)
-            else:
-                line = f" {C.BRED}HTTP login failed — connecting as guest{C.R}"
-                print(line)
-                self._log_line(line)
+            line = (
+                f"{C.BYEL}Login requested for {self.username}, but no password was "
+                f"found. Connecting as guest.{C.R}"
+            )
+            print(line)
+            self._log_line(line)
+            if self.require_auth:
+                raise RuntimeError("Authentication required, but no password was found")
+        elif self.username and self.password:
+            while True:
+                line = f"{C.D}Logging in as {self.username}...{C.R}"
+                print(line, end="", flush=True)
+                self._log_line(line.rstrip())
+                self.auth_cookie = cytube_http_login(
+                    self.username, self.password, self.server
+                )
+                if self.auth_cookie:
+                    self.auth_failure_reason = None
+                    line = f" {C.GRN}authenticated{C.R}"
+                    print(line)
+                    self._log_line(line)
+                    break
+
                 self.auth_cookie = None
+                self.auth_failure_reason = (
+                    f"HTTP login failed for '{self.username}'. "
+                    f"You are connected as guest."
+                )
+                line = f" {C.BRED}authentication failed{C.R}"
+                print(line)
+                self._log_line(line)
+                line = (
+                    f"{C.BRED}⚠ You are in read-only mode; authentication did not "
+                    f"succeed.{C.R}"
+                )
+                print(line)
+                self._log_line(line)
+
+                if self._prompt_login_retry():
+                    continue
+                if self.require_auth:
+                    raise RuntimeError("Authentication required, but login failed")
+                break
 
         self._reconnect = True
         delay = RECONNECT_BASE_DELAY

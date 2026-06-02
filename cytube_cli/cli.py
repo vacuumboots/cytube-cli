@@ -48,6 +48,11 @@ def main():
         metavar="FILE",
         help="Log all chat messages to a file",
     )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        help="Exit instead of continuing in guest mode when login fails",
+    )
     args = parser.parse_args()
 
     login_user, login_pass = resolve_credentials(args.login, args.password)
@@ -72,6 +77,7 @@ def main():
         hide_usercount=args.hide_usercount,
         no_motd=args.no_motd,
         log_file=args.log,
+        require_auth=args.require_auth,
     )
 
     try:

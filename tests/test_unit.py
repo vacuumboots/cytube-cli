@@ -1,6 +1,5 @@
 """Unit tests for cytube_cli — auth, colors, commands, and server resolution."""
 
-import io
 import os
 import subprocess
 import sys
@@ -10,7 +9,6 @@ from unittest.mock import patch
 import pytest
 
 import cytube_cli
-
 
 # ── Version ─────────────────────────────────────────────────────
 
@@ -438,6 +436,50 @@ class TestReconnect:
         assert c.running is False
 
 
+class TestAuthFailures:
+    def test_connect_login_failure_sets_read_only_reason(self):
+        from cytube_cli.client import ChatClient
+
+        c = ChatClient("ch", "https://cytu.be", "alice", "badpw")
+        c._open_log = MagicMock()
+        c._close_log = MagicMock()
+        c._do_connect = MagicMock(side_effect=Exception("stop"))
+        c._prompt_login_retry = MagicMock(return_value=False)
+        c._reconnect = False
+        c.running = False
+
+        with patch("cytube_cli.client.cytube_http_login", return_value=None):
+            c.connect("https://backend")
+
+        assert c.auth_failure_reason is not None
+        assert "HTTP login failed" in c.auth_failure_reason
+        c._prompt_login_retry.assert_called_once()
+
+    def test_connect_login_failure_can_require_auth(self):
+        from cytube_cli.client import ChatClient
+
+        c = ChatClient("ch", "https://cytu.be", "alice", "badpw", require_auth=True)
+        c._open_log = MagicMock()
+        c._close_log = MagicMock()
+        c._prompt_login_retry = MagicMock(return_value=False)
+
+        with (
+            patch("cytube_cli.client.cytube_http_login", return_value=None),
+            pytest.raises(RuntimeError, match="Authentication required"),
+        ):
+            c.connect("https://backend")
+
+    def test_connect_missing_password_can_require_auth(self):
+        from cytube_cli.client import ChatClient
+
+        c = ChatClient("ch", "https://cytu.be", "alice", None, require_auth=True)
+        c._open_log = MagicMock()
+        c._close_log = MagicMock()
+
+        with pytest.raises(RuntimeError, match="Authentication required"):
+            c.connect("https://backend")
+
+
 # ── CLI ─────────────────────────────────────────────────────────
 
 def test_cli_help():
@@ -450,6 +492,7 @@ def test_cli_help():
     assert "--log" in result.stdout
     assert "--version" in result.stdout
     assert "--hide-joins" in result.stdout
+    assert "--require-auth" in result.stdout
 
 
 # ── Import sanity ───────────────────────────────────────────────

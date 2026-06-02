@@ -24,6 +24,7 @@ pip install -r requirements.txt
 cytube-chat 420Grindhouse                        # guest (read-only)
 cytube-chat 420Grindhouse --login myname         # login (reads .env)
 cytube-chat 420Grindhouse --login myname --password mypass
+cytube-chat 420Grindhouse --login myname --require-auth  # exit if auth fails
 
 # Flags
 cytube-chat 420Grindhouse --hide-joins --hide-usercount --no-motd
@@ -40,6 +41,10 @@ Credentials are resolved in this order:
 1. `--login` / `--password` CLI flags
 2. `CYTUBE_USERNAME` / `CYTUBE_PASSWORD` environment variables (set in `.env` or exported)
 3. `~/.cytube_creds` file (username on line 1, password on line 2)
+
+If login fails, the client now prints a prominent read-only warning and can
+interactively prompt to retry with a new password (TTY only). Use
+`--require-auth` to exit immediately instead of continuing as guest.
 
 To use a `.env` file:
 
