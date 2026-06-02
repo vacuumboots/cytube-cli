@@ -1,6 +1,9 @@
 """Socket.IO chat client — connects to a cytu.be room and handles messages."""
 
+import platform
+import re
 import select
+import subprocess
 import sys
 import termios
 import time
@@ -73,6 +76,40 @@ class ChatClient:
             self._logfile.write(plain + "\n")
             self._logfile.flush()
 
+    def _is_mention(self, msg: str) -> bool:
+        if not self.username:
+            return False
+        pattern = rf"(?<![A-Za-z0-9_])@{re.escape(self.username)}(?![A-Za-z0-9_])"
+        return re.search(pattern, msg, flags=re.IGNORECASE) is not None
+
+    def _notify_mention(self, from_user: str, msg: str) -> None:
+        title = f"cytube mention from {from_user}"
+        body = msg.strip() or "(empty message)"
+        if len(body) > 200:
+            body = body[:197] + "..."
+
+        try:
+            system = platform.system()
+            if system == "Darwin":
+                esc_body = body.replace("\\", "\\\\").replace('"', '\\"')
+                esc_title = title.replace("\\", "\\\\").replace('"', '\\"')
+                script = f'display notification "{esc_body}" with title "{esc_title}"'
+                subprocess.run(
+                    ["osascript", "-e", script],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif system == "Linux":
+                subprocess.run(
+                    ["notify-send", title, body],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
     # ── Socket.IO event handlers ──────────────────────────────────
 
     def _setup_handlers(self):
@@ -86,6 +123,7 @@ class ChatClient:
             if data.get("success"):
                 self.logged_in = True
                 name = data.get("name", self.username)
+                self.username = name
                 line = f"\r{C.BGRN}✓ Logged in as {name}{C.R}"
                 print(line)
                 self._log_line(line)
@@ -104,6 +142,13 @@ class ChatClient:
             meta = data.get("meta", {})
             meta_class = meta.get("addClass", "")
             timestamp = data.get("time", int(time.time() * 1000))
+
+            if (
+                self._is_mention(msg)
+                and self.username
+                and username.lower() != self.username.lower()
+            ):
+                self._notify_mention(username, msg)
 
             nc = name_color(username)
             prefix, suffix = META_FMT.get(meta_class, ("", ""))

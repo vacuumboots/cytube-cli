@@ -347,6 +347,32 @@ class TestChatClientCommands:
         client._handle_command("hello chat")
         client.sio.emit.assert_called_once()
 
+    def test_chat_msg_mention_triggers_notification(self, client):
+        client.username = "Alice"
+        client._notify_mention = MagicMock()
+        handler = client.sio.handlers["/"]["chatMsg"]
+
+        handler({"username": "Bob", "msg": "hey @alice", "meta": {}, "time": 0})
+
+        client._notify_mention.assert_called_once_with("Bob", "hey @alice")
+
+    def test_chat_msg_no_notification_for_own_mention(self, client):
+        client.username = "Alice"
+        client._notify_mention = MagicMock()
+        handler = client.sio.handlers["/"]["chatMsg"]
+
+        handler({"username": "alice", "msg": "I said @Alice", "meta": {}, "time": 0})
+
+        client._notify_mention.assert_not_called()
+
+    def test_is_mention_requires_word_boundary(self, client):
+        client.username = "alice"
+
+        assert client._is_mention("hello @alice")
+        assert client._is_mention("hello @ALICE!")
+        assert not client._is_mention("hello @alice1")
+        assert not client._is_mention("hello @malice")
+
     def test_user_tracking_add(self):
         """addUser handler tracks users in _users set."""
         from cytube_cli.client import ChatClient

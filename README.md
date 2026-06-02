@@ -58,6 +58,13 @@ cp .env.example .env
 
 Anything else is sent as a chat message.
 
+## Mentions
+
+If someone mentions you as `@yourname` in chat, `cytube-cli` triggers a native desktop notification:
+
+- macOS: `osascript`
+- Linux: `notify-send`
+
 ## How it works
 
 - Fetches the channel's Socket.IO backend from `/socketconfig/{channel}.json`
