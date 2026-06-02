@@ -366,21 +366,19 @@ class ChatClient:
 
         if self.username and not self.password:
             self.auth_failure_reason = (
-                f"Login requested for '{self.username}', but no password was provided."
+                "Login was requested, but no password was provided."
             )
             line = (
-                f"{C.BYEL}Login requested for {self.username}, but no password was "
-                f"found. Connecting as guest.{C.R}"
+                f"{C.BYEL}Login requested, but no password was found. "
+                f"Connecting as guest.{C.R}"
             )
             print(line)
-            self._log_line(line)
             if self.require_auth:
                 raise RuntimeError("Authentication required, but no password was found")
         elif self.username and self.password:
             while True:
-                line = f"{C.D}Logging in as {self.username}...{C.R}"
+                line = f"{C.D}Attempting login...{C.R}"
                 print(line, end="", flush=True)
-                self._log_line(line.rstrip())
                 self.auth_cookie = cytube_http_login(
                     self.username, self.password, self.server
                 )
@@ -388,23 +386,19 @@ class ChatClient:
                     self.auth_failure_reason = None
                     line = f" {C.GRN}authenticated{C.R}"
                     print(line)
-                    self._log_line(line)
                     break
 
                 self.auth_cookie = None
                 self.auth_failure_reason = (
-                    f"HTTP login failed for '{self.username}'. "
-                    f"You are connected as guest."
+                    "HTTP login failed. You are connected as guest."
                 )
                 line = f" {C.BRED}authentication failed{C.R}"
                 print(line)
-                self._log_line(line)
                 line = (
                     f"{C.BRED}⚠ You are in read-only mode; authentication did not "
                     f"succeed.{C.R}"
                 )
                 print(line)
-                self._log_line(line)
 
                 if self._prompt_login_retry():
                     continue
