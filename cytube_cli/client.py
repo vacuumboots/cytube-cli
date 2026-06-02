@@ -20,6 +20,7 @@ from cytube_cli.colors import ts
 RECONNECT_BASE_DELAY = 1.0   # seconds
 RECONNECT_MAX_DELAY = 30.0    # seconds
 RECONNECT_BACKOFF = 2.0       # multiplier
+RECONNECT_MAX_RETRIES = 5     # retries after an established disconnect/failure
 
 
 class ChatClient:
@@ -51,6 +52,7 @@ class ChatClient:
         self._users: set[str] = set()  # track who's in the room
         self._logfile = None
         self._reconnect = False  # True when we want to reconnect after disconnect
+        self._disconnected = False
         self.sio = socketio.Client(logger=False, engineio_logger=False)
         self._setup_handlers()
 
@@ -79,6 +81,7 @@ class ChatClient:
 
         @self.sio.on("connect")
         def on_connect():
+            self._disconnected = False
             self.sio.emit("joinChannel", {"name": self.channel})
 
         @self.sio.on("login")
@@ -189,8 +192,7 @@ class ChatClient:
 
         @self.sio.on("disconnect")
         def on_disconnect():
-            # Let the reconnect loop handle reconnection
-            pass
+            self._disconnected = True
 
     # ── Prompt restoration ────────────────────────────────────────
 
@@ -273,7 +275,7 @@ class ChatClient:
         old_settings = termios.tcgetattr(fd)
         tty.setraw(fd)
         try:
-            while self.running:
+            while self.running and not self._disconnected:
                 r, _, _ = select.select([sys.stdin], [], [], 0.1)
                 if not r:
                     continue
@@ -348,32 +350,46 @@ class ChatClient:
 
         self._reconnect = True
         delay = RECONNECT_BASE_DELAY
+        retries = 0
+        last_error = None
 
         while self.running:
             line = f"{C.D}Connecting...{C.R}"
             print(line, end="", flush=True)
             self._log_line(line.rstrip())
             try:
+                self._disconnected = False
                 self._do_connect(backend)
                 line = f" {C.GRN}connected!{C.R}"
                 print(line)
                 self._log_line(line)
                 delay = RECONNECT_BASE_DELAY  # reset backoff on success
+                retries = 0
+                last_error = None
                 self.input_loop()
             except Exception as e:
-                line = f" {C.BRED}failed: {e}{C.R}"
-                print(line)
-                self._log_line(line)
+                self._disconnected = True
+                last_error = str(e)
 
             if not self._reconnect:
                 break
 
+            if self.running and not self._disconnected:
+                break
+
             if self.running:
-                line = (
-                    f"{C.D}Reconnecting in {delay:.0f}s...{C.R}"
-                )
-                print(line)
-                self._log_line(line)
+                retries += 1
+                if retries > RECONNECT_MAX_RETRIES:
+                    line = (
+                        f"{C.BRED}Reconnect failed after "
+                        f"{RECONNECT_MAX_RETRIES} retries{C.R}"
+                    )
+                    if last_error:
+                        line = f"{line}: {last_error}"
+                    print(line)
+                    self._log_line(line)
+                    self.running = False
+                    break
                 time.sleep(delay)
                 delay = min(delay * RECONNECT_BACKOFF, RECONNECT_MAX_DELAY)
 

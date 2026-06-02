@@ -65,7 +65,7 @@ Anything else is sent as a chat message.
 - Connects via Socket.IO (WebSocket with polling fallback)
 - Renders messages with consistent colored usernames (deterministic MD5-based color hashing)
 - Supports cytu.be message types: standard chat, `/me` actions, emotes, announcements, server whispers, and drink events
-- Auto-reconnects with exponential backoff on connection loss (1s → 2s → 4s → … → 30s max)
+- Auto-reconnects with exponential backoff on connection loss (1s → 2s → 4s → … → 30s max), then exits after 5 failed retries
 
 ## License
 

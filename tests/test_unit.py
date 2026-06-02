@@ -437,6 +437,59 @@ class TestReconnect:
         assert c._reconnect is False
         assert c.running is False
 
+    def test_disconnect_handler_marks_disconnected(self):
+        from cytube_cli.client import ChatClient
+
+        c = ChatClient("ch", "https://cytu.be", None, None)
+        c._disconnected = False
+        c.sio.handlers["/"]["disconnect"]()
+        assert c._disconnected is True
+
+    def test_reconnect_stops_after_max_retries(self, monkeypatch):
+        from cytube_cli.client import ChatClient
+
+        monkeypatch.setattr("cytube_cli.client.RECONNECT_MAX_RETRIES", 2)
+        monkeypatch.setattr("cytube_cli.client.RECONNECT_BASE_DELAY", 0)
+
+        c = ChatClient("ch", "https://cytu.be", None, None)
+        c._open_log = MagicMock()
+        c._close_log = MagicMock()
+        c._do_connect = MagicMock(side_effect=Exception("boom"))
+
+        with patch("cytube_cli.client.time.sleep") as sleep:
+            c.connect("https://backend")
+
+        assert c._do_connect.call_count == 3
+        assert sleep.call_count == 2
+        assert c.running is False
+
+    def test_disconnect_triggers_reconnect_cycle(self, monkeypatch):
+        from cytube_cli.client import ChatClient
+
+        monkeypatch.setattr("cytube_cli.client.RECONNECT_BASE_DELAY", 0)
+
+        c = ChatClient("ch", "https://cytu.be", None, None)
+        c._open_log = MagicMock()
+        c._close_log = MagicMock()
+        c._do_connect = MagicMock()
+        calls = {"n": 0}
+
+        def fake_input_loop():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                c._disconnected = True
+            else:
+                c._reconnect = False
+                c.running = False
+
+        c.input_loop = MagicMock(side_effect=fake_input_loop)
+
+        with patch("cytube_cli.client.time.sleep") as sleep:
+            c.connect("https://backend")
+
+        assert c._do_connect.call_count == 2
+        assert sleep.call_count == 1
+
 
 # ── CLI ─────────────────────────────────────────────────────────
 
