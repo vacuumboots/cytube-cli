@@ -107,7 +107,7 @@ class ChatClient:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-        except Exception:
+        except OSError:
             pass
 
     # ── Socket.IO event handlers ──────────────────────────────────
