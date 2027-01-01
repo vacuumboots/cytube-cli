@@ -10,6 +10,25 @@ permissions:
   contents: read
 
 jobs:
+  blood:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Clang and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test, and build Blood release binary
+        working-directory: blood
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build cytube_cli.main --release -o ./cytube-chat
+          ./cytube-chat --version
+
   lint:
     runs-on: ubuntu-latest
     steps:
