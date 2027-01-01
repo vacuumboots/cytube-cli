@@ -432,3 +432,123 @@ test "pm event rendering and /msg command encoding" {
     assert act == InputAction.SendPm { to: "Bob", msg: "hello back" };
     assert encode_pm("Bob", "hi") == "42[\"pm\",{\"to\":\"Bob\",\"msg\":\"hi\",\"meta\":{}}]";
 }
+
+test "integration: cytube_http_login succeeds against stubbed GET/POST /login" {
+    let post_headers = http.ClientHeaders.new();
+    post_headers.append("Set-Cookie", "auth=sess_abc123; Path=/; HttpOnly")?;
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: Option.Some(http.Method.Get),
+                matcher: http.StubMatch.Exact { path: "/login" },
+                reply: http.StubReply.Ok {
+                    status: 200u16,
+                    body: std.bytes.of_str("<form><input type=\"hidden\" name=\"_csrf\" value=\"tok_xyz\"></form>"),
+                },
+            },
+            http.StubRoute {
+                method: Option.Some(http.Method.Post),
+                matcher: http.StubMatch.Exact { path: "/login" },
+                reply: http.StubReply.Ok {
+                    status: 302u16,
+                    headers: move post_headers,
+                    body: std.bytes.of_str(""),
+                },
+            },
+        ],
+    };
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cookie = cytube_http_login("alice", "secret", "https://cytu.be");
+        assert cookie == Option.Some("sess_abc123");
+    }
+}
+
+test "integration: cytube_http_login returns None on bad credentials" {
+    let stub_cfg = http.ClientStubConfig {
+        routes: [
+            http.StubRoute {
+                method: Option.Some(http.Method.Get),
+                matcher: http.StubMatch.Exact { path: "/login" },
+                reply: http.StubReply.Ok {
+                    status: 200u16,
+                    body: std.bytes.of_str("<input name=\"_csrf\" value=\"tok_xyz\">"),
+                },
+            },
+            http.StubRoute {
+                method: Option.Some(http.Method.Post),
+                matcher: http.StubMatch.Exact { path: "/login" },
+                reply: http.StubReply.Ok {
+                    status: 200u16,
+                    body: std.bytes.of_str("Invalid username or password"),
+                },
+            },
+        ],
+    };
+    provide { http.Client.Stub(move stub_cfg) } {
+        let cookie = cytube_http_login("alice", "wrong", "https://cytu.be");
+        assert cookie.is_none();
+    }
+}
+
+test "integration: full Engine.IO/Socket.IO session round-trip across chat, media, PM, history, and quit" {
+    let st = ChatState.new("420Grindhouse", Option.Some("Alice"), false, false, false);
+
+    // Server sends EIO Open, SIO Connect, Login, Userlist, ChangeMedia, ChatMsg, PM, Ping
+    let frames = [
+        "0{\"sid\":\"s1\",\"pingInterval\":25000,\"pingTimeout\":60000}",
+        "40{\"sid\":\"s2\"}",
+        "42[\"login\",{\"success\":true,\"name\":\"Alice\"}]",
+        "42[\"userlist\",[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]]",
+        "42[\"changeMedia\",{\"title\":\"Nosferatu\",\"seconds\":5640}]",
+        "42[\"chatMsg\",{\"username\":\"Bob\",\"msg\":\"hey @alice great film\",\"meta\":{},\"time\":0}]",
+        "42[\"pm\",{\"username\":\"Bob\",\"to\":\"Alice\",\"msg\":\"secret note\",\"time\":0}]",
+        "2",
+    ];
+
+    let saw_open = false;
+    let saw_connect = false;
+    let saw_ping = false;
+    let i: u64 = 0;
+    while i < frames.len() {
+        let pkt = parse_eio_packet(frames[i]);
+        match pkt {
+            .Open { sid: _, ping_interval_ms: _, ping_timeout_ms: _ } => { saw_open = true; }
+            .Ping => { saw_ping = true; }
+            .Message(sio) => match sio {
+                .Connect(_) => { saw_connect = true; }
+                .Event { name, payload } => {
+                    let ev = decode_chat_event(name, payload, 0);
+                    match apply_event(mut st, ev, "12:00") {
+                        .Some(line) => { record_history(mut st, line); }
+                        .None => {}
+                    }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+        i = i + 1;
+    }
+
+    assert saw_open && saw_connect && saw_ping;
+    assert st.logged_in;
+    assert st.users.len() == 2;
+    assert st.history.len() == 4;
+
+    let (names_out, _) = apply_input_line(mut st, "/names");
+    assert (names_out ?? "").contains("Bob");
+
+    let (now_out, _) = apply_input_line(mut st, "/now");
+    assert (now_out ?? "").contains("Nosferatu");
+
+    let hits = search_lines(st.history.view_of(), "secret");
+    assert hits.len() == 1;
+    assert hits[0].contains("secret note");
+
+    let (_, pm_act) = apply_input_line(mut st, "/msg Bob thanks!");
+    assert pm_act == InputAction.SendPm { to: "Bob", msg: "thanks!" };
+
+    let (_, quit_act) = apply_input_line(mut st, "/quit");
+    assert quit_act == InputAction.Quit;
+    assert !st.running && !st.should_reconnect;
+}
