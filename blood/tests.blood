@@ -382,3 +382,53 @@ test "parse_cli_args parses --save-history" {
     let a = parse_cli_args(["room", "--save-history"])?;
     assert a.save_history;
 }
+
+test "format_duration formats live, mm:ss, and hh:mm:ss" {
+    assert format_duration(0) == "live";
+    assert format_duration(65) == "1:05";
+    assert format_duration(3661) == "1:01:01";
+}
+
+test "changeMedia, playlist, and emoteList update state and commands" {
+    let st = ChatState.new("room", Option.None, false, false, false);
+    let cm_json = std.json.Value.parse("{\"title\":\"Night of the Living Dead\",\"seconds\":5760}")?;
+    let cm_ev = decode_chat_event("changeMedia", cm_json, 0);
+    let cm_out = apply_event(mut st, cm_ev, "12:00");
+    assert cm_out.is_some();
+
+    let (now_out, _) = apply_input_line(mut st, "/now");
+    match now_out {
+        .Some(s) => { assert s.contains("Night of the Living Dead (1:36:00)"); }
+        .None => { assert false; }
+    }
+
+    let pl_json = std.json.Value.parse("[{\"media\":{\"title\":\"Plan 9\",\"seconds\":4740}}]")?;
+    let _ = apply_event(mut st, decode_chat_event("playlist", pl_json, 0), "12:00");
+    let (pl_out, _) = apply_input_line(mut st, "/playlist");
+    match pl_out {
+        .Some(s) => { assert s.contains("Plan 9 (1:19:00)"); }
+        .None => { assert false; }
+    }
+
+    let em_json = std.json.Value.parse("[{\"name\":\":popcorn:\"},{\"name\":\":reel:\"}]")?;
+    let _ = apply_event(mut st, decode_chat_event("emoteList", em_json, 0), "12:00");
+    let (em_out, _) = apply_input_line(mut st, "/emotes");
+    match em_out {
+        .Some(s) => { assert s.contains(":popcorn:") && s.contains(":reel:"); }
+        .None => { assert false; }
+    }
+}
+
+test "pm event rendering and /msg command encoding" {
+    let st = ChatState.new("room", Option.Some("Alice"), false, false, false);
+    st.logged_in = true;
+    let pm_json = std.json.Value.parse("{\"username\":\"Bob\",\"to\":\"Alice\",\"msg\":\"hey there\",\"time\":0}")?;
+    let out = apply_event(mut st, decode_chat_event("pm", pm_json, 0), "12:00");
+    match out {
+        .Some(s) => { assert s.contains("Bob") && s.contains("Alice") && s.contains("hey there"); }
+        .None => { assert false; }
+    }
+    let (_, act) = apply_input_line(mut st, "/msg Bob hello back");
+    assert act == InputAction.SendPm { to: "Bob", msg: "hello back" };
+    assert encode_pm("Bob", "hi") == "42[\"pm\",{\"to\":\"Bob\",\"msg\":\"hi\",\"meta\":{}}]";
+}

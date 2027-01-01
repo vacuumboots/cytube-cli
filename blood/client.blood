@@ -271,6 +271,18 @@ fn run_session(
                                     }
                                 }
                             }
+                            .SendPm { to, msg } => {
+                                let frame = encode_pm(to, msg);
+                                let dl = std.sys.Clock.now() + 5_000_000_000u64;
+                                try {
+                                    mut_conn.send_text(frame, dl)?;
+                                } catch {
+                                    _ => {
+                                        emit_line(log_file.clone(), "${C_BRED}Failed to send PM (disconnected?)${C_R}");
+                                        disconnected = true;
+                                    }
+                                }
+                            }
                             .SendChat(text) => {
                                 let frame = encode_chat_msg(text);
                                 let dl = std.sys.Clock.now() + 5_000_000_000u64;
@@ -343,10 +355,18 @@ fn run_session(
                                                         Option.None
                                                     }
                                                 }
+                                                .Pm { from, to: _, msg, time_ms: _ } => {
+                                                    let is_self = match state.username {
+                                                        .Some(me) => from.lower() == me.lower(),
+                                                        .None => false,
+                                                    };
+                                                    if !is_self { Option.Some((from.clone(), msg.clone())) } else { Option.None }
+                                                }
                                                 _ => Option.None,
                                             };
                                             let ts_str = match chat_ev {
                                                 .ChatMsg { username: _, msg: _, meta_class: _, time_ms } => ts_local(time_ms),
+                                                .Pm { from: _, to: _, msg: _, time_ms } => ts_local(time_ms),
                                                 _ => ts_local(cur_ms),
                                             };
                                             match apply_event(mut state, chat_ev, ts_str) {
