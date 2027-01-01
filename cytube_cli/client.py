@@ -17,9 +17,9 @@ from cytube_cli.colors import strip_html
 from cytube_cli.colors import ts
 
 # ── Reconnect constants ────────────────────────────────────────
-RECONNECT_BASE_DELAY = 1.0   # seconds
-RECONNECT_MAX_DELAY = 30.0    # seconds
-RECONNECT_BACKOFF = 2.0       # multiplier
+RECONNECT_BASE_DELAY = 1.0  # seconds
+RECONNECT_MAX_DELAY = 30.0  # seconds
+RECONNECT_BACKOFF = 2.0  # multiplier
 
 
 class ChatClient:
@@ -369,9 +369,7 @@ class ChatClient:
                 break
 
             if self.running:
-                line = (
-                    f"{C.D}Reconnecting in {delay:.0f}s...{C.R}"
-                )
+                line = f"{C.D}Reconnecting in {delay:.0f}s...{C.R}"
                 print(line)
                 self._log_line(line)
                 time.sleep(delay)
