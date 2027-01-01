@@ -1,10 +1,6 @@
-__pycache__/
-*.pyc
+.blood/
+cytube-chat
+*.o
+*.ll
 .env
-*.egg-info/
-dist/
-build/
-.venv/
 .DS_Store
-cytube_cli.egg-info/
-uv.lock
