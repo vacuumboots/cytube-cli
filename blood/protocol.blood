@@ -308,6 +308,56 @@ pub fn ChatState.new(
         }
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// Case-insensitive, boundary-aware @username mention check.
+pub fn is_mention(msg: str, username: str) -> bool {
+    if username.is_empty() || msg.is_empty() {
+        return false;
+    }
+    let haystack = msg.lower();
+    let needle = "@${username.lower()}";
+    let h_bytes_buf = std.bytes.of_str(haystack);
+    let h_bytes = h_bytes_buf.view_of();
+    let n_len = needle.len();
+    let search_from: u64 = 0;
+    while search_from < haystack.len() {
+        let found: Option<u64> = try haystack.find_from(needle, search_from);
+        match found {
+            .None => { return false; }
+            .Some(pos) => {
+                let before_ok = if pos == 0u64 { true } else { !is_ident_byte(h_bytes[pos - 1u64]) };
+                let after_pos = pos + n_len;
+                let after_ok = if after_pos >= h_bytes.len() { true } else { !is_ident_byte(h_bytes[after_pos]) };
+                if before_ok && after_ok {
+                    return true;
+                }
+                search_from = pos + 1u64;
+            }
+        }
+    }
+    false
+}
+
+/// Return true if an incoming chat message mentions the logged-in user (ignoring self-mentions).
+pub fn is_mention_for_user(self_user: Option<str>, sender: str, msg: str) -> bool {
+    match self_user {
+        .None => false,
+        .Some(me) => {
+            if sender.lower() == me.lower() {
+                false
+            } else {
+                is_mention(msg, me)
+            }
+        }
+    }
+}
+
 fn add_unique_user(mut users: Vec<str>, name: str) {
     if !users.contains(name) {
         users.push(name.clone());
@@ -341,6 +391,7 @@ pub fn apply_event(mut state: ChatState, ev: ChatEvent, ts_str: str) -> Option<s
             } else {
                 name
             };
+            state.username = Option.Some(disp.clone());
             Option.Some("${C_BGRN}✓ Logged in as ${disp}${C_R}")
         }
         .LoginFail(err) => {
@@ -349,10 +400,12 @@ pub fn apply_event(mut state: ChatState, ev: ChatEvent, ts_str: str) -> Option<s
         .ChatMsg { username, msg, meta_class, time_ms: _ } => {
             let nc = name_color(username);
             let (prefix, suffix) = meta_fmt(meta_class);
+            let mentioned = is_mention_for_user(state.username.clone(), username.clone(), msg.clone());
+            let body_str = if mentioned { "${C_B}${C_BYEL}${msg}${C_R}" } else { msg };
             if meta_class == "action" || meta_class == "emote" {
-                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R} ${msg}")
+                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R} ${body_str}")
             } else {
-                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R}${suffix}${C_R}: ${msg}")
+                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R}${suffix}${C_R}: ${body_str}")
             }
         }
         .UserCount(n) => {
