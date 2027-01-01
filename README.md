@@ -21,6 +21,16 @@ blood test
 blood build cytube_cli.main --release -o ./cytube-chat
 ```
 
+## Docker
+
+A multi-stage, non-root image (uid `1000`) is published to GitHub Container Registry:
+
+```bash
+docker run --rm -it ghcr.io/vacuumboots/cytube-cli:latest 420Grindhouse
+# Or as a read-only chat logger:
+docker run --rm -v "$PWD/logs:/logs" ghcr.io/vacuumboots/cytube-cli:latest 420Grindhouse --log /logs/chat.log
+```
+
 ## Usage
 
 ```bash

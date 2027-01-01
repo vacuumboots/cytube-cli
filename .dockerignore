@@ -1,0 +1,8 @@
+.git
+.github
+.blood
+.env
+cytube-chat
+static
+*.o
+*.ll
