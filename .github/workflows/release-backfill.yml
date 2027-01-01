@@ -1,0 +1,147 @@
+name: Release backfill
+
+# Attaches release binaries to published releases that are missing them, for
+# example a release created on the website from a tag that the Release
+# workflow did not build. Safe to run repeatedly: releases that already have
+# all four expected assets are skipped, and nothing is deleted.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-backfill
+  cancel-in-progress: false
+
+env:
+  EXPECTED_ASSETS: cytube-chat-linux-x86_64.tar.gz cytube-chat-linux-arm64.tar.gz cytube-chat-macos-arm64.tar.gz SHA256SUMS.txt
+
+jobs:
+  discover:
+    name: Find releases missing assets
+    runs-on: ubuntu-latest
+    outputs:
+      tags: ${{ steps.find.outputs.tags }}
+      matrix: ${{ steps.find.outputs.matrix }}
+      any: ${{ steps.find.outputs.any }}
+    steps:
+      - name: List published releases missing expected assets
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/releases" --paginate > releases.json
+          python3 - <<'PY'
+          import json, os, re
+          expected = set(os.environ["EXPECTED_ASSETS"].split())
+          targets = [
+              {"os": "ubuntu-latest", "target": "linux-x86_64"},
+              {"os": "ubuntu-24.04-arm", "target": "linux-arm64"},
+              {"os": "macos-15", "target": "macos-arm64"},
+          ]
+          releases = json.load(open("releases.json"))
+          tags = []
+          for r in releases:
+              tag = r["tag_name"]
+              if r.get("draft"):
+                  continue
+              if not re.fullmatch(r"[vV][0-9][A-Za-z0-9._-]*", tag):
+                  print(f"skip {tag}: not a version tag")
+                  continue
+              names = {a["name"] for a in r.get("assets", [])}
+              missing = sorted(expected - names)
+              if missing:
+                  print(f"{tag}: missing {', '.join(missing)}")
+                  tags.append(tag)
+              else:
+                  print(f"{tag}: complete")
+          matrix = [dict(t, tag=tag) for tag in tags for t in targets]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"tags={json.dumps(tags)}\n")
+              out.write(f"matrix={json.dumps({'include': matrix})}\n")
+              out.write(f"any={'true' if tags else 'false'}\n")
+          PY
+
+  build:
+    name: Build ${{ matrix.tag }} (${{ matrix.target }})
+    needs: discover
+    if: needs.discover.outputs.any == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ matrix.tag }}
+      - name: Install Clang and lld (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Blood 0.0.30
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test and build release binary
+        run: |
+          blood --version
+          blood test
+          blood build cytube_cli.main --release -o ./cytube-chat
+          ./cytube-chat --version
+      - name: Package tarball
+        run: |
+          mkdir -p dist
+          tar -czf "dist/cytube-chat-${{ matrix.target }}.tar.gz" cytube-chat README.md LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backfill-${{ matrix.tag }}-${{ matrix.target }}
+          path: dist/cytube-chat-${{ matrix.target }}.tar.gz
+
+  publish:
+    name: Upload assets to ${{ matrix.tag }}
+    needs: [discover, build]
+    if: needs.discover.outputs.any == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJson(needs.discover.outputs.tags) }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: backfill-${{ matrix.tag }}-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum cytube-chat-linux-x86_64.tar.gz cytube-chat-linux-arm64.tar.gz cytube-chat-macos-arm64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload missing assets
+        run: |
+          set -euo pipefail
+          present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          complete=true
+          for f in $EXPECTED_ASSETS; do
+            grep -qxF "$f" <<< "$present" || complete=false
+          done
+          if [ "$complete" = true ]; then
+            echo "Release $TAG already has all expected assets; nothing to upload."
+            exit 0
+          fi
+          files=()
+          for f in $EXPECTED_ASSETS; do files+=("dist/$f"); done
+          gh release upload "$TAG" "${files[@]}" --clobber
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size)"'
