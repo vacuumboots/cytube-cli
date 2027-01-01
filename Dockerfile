@@ -5,7 +5,7 @@ FROM ubuntu:24.04 AS builder
 ARG BLOOD_VERSION=0.0.30
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl clang lld \
+    ca-certificates curl git clang lld \
     && rm -rf /var/lib/apt/lists/*
 
 RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
