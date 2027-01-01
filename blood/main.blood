@@ -15,6 +15,7 @@ pub struct CliArgs {
     pub require_auth: bool,
     pub notify: bool,
     pub bell: bool,
+    pub save_history: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -54,6 +55,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let require_auth = false;
     let notify = false;
     let bell = false;
+    let save_history = false;
     let show_help = false;
     let show_version = false;
 
@@ -76,6 +78,8 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             notify = true;
         } else if a == "--bell" {
             bell = true;
+        } else if a == "--save-history" {
+            save_history = true;
         } else if a == "--server" {
             if i + 1 >= args.len() { fail CliError.MissingValue("--server"); }
             i = i + 1;
@@ -125,6 +129,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
         require_auth: require_auth,
         notify: notify,
         bell: bell,
+        save_history: save_history,
         show_help: show_help,
         show_version: show_version,
     }
@@ -155,6 +160,7 @@ options:
   --require-auth        Exit with error instead of falling back to guest mode if login fails
   --notify              Desktop notification on @mention (falls back to terminal bell)
   --bell                Ring terminal bell on @mention
+  --save-history        Save per-channel history to ~/.local/share/cytube-cli/<channel>.log
 "
 }
 
@@ -278,6 +284,22 @@ pub fn main() -> u8 {
         let hb = std.bytes.of_str(header);
         try { std.sys.Stdio.write_out(hb.view_of())?; } catch { _ => {} }
 
+        let effective_log: Option<str> = match args.log_file {
+            .Some(p) => Option.Some(p),
+            .None => if args.save_history {
+                match std.sys.Env.var_non_empty("HOME") {
+                    .Some(home) => {
+                        let hist_dir = std.path.join(home, ".local/share/cytube-cli");
+                        try { std.sys.Fs.make_dir_all(hist_dir.clone())?; } catch { _ => {} }
+                        Option.Some(std.path.join(hist_dir, "${args.channel}.log"))
+                    }
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            },
+        };
+
         let opts = ClientOptions {
             channel: args.channel,
             server: args.server,
@@ -286,7 +308,7 @@ pub fn main() -> u8 {
             hide_joins: args.hide_joins,
             hide_usercount: args.hide_usercount,
             no_motd: args.no_motd,
-            log_file: args.log_file,
+            log_file: effective_log,
             max_retries: args.max_retries,
             require_auth: args.require_auth,
             notify: args.notify,

@@ -342,3 +342,43 @@ test "parse_cli_args parses --notify and --bell" {
     assert a.notify;
     assert a.bell;
 }
+
+test "record_history strips ANSI and /history returns recent lines" {
+    let st = ChatState.new("room", Option.None, false, false, false);
+    record_history(mut st, "${C_GRN}12:00 Alice: hello${C_R}");
+    record_history(mut st, "12:01 Bob: world");
+    record_history(mut st, "12:02 Carol: blood rocks");
+    assert st.history.len() == 3;
+    assert st.history[0] == "12:00 Alice: hello";
+
+    let (out, act) = apply_input_line(mut st, "/history 2");
+    assert act == InputAction.None;
+    match out {
+        .Some(txt) => {
+            assert !txt.contains("Alice");
+            assert txt.contains("Bob: world");
+            assert txt.contains("Carol: blood rocks");
+        }
+        .None => { assert false; }
+    }
+}
+
+test "search_lines matches case-insensitively and /search emits InputAction.Search" {
+    let lines = ["12:00 Alice: Hello World", "12:01 Bob: goodbye", "12:02 Carol: HELLO again"];
+    let hits = search_lines(lines, "hello");
+    assert hits.len() == 2;
+    assert hits[0].contains("Alice");
+    assert hits[1].contains("Carol");
+
+    let st = ChatState.new("room", Option.None, false, false, false);
+    let (_, act) = apply_input_line(mut st, "/search movies");
+    assert act == InputAction.Search("movies");
+    let (usage, act2) = apply_input_line(mut st, "/search");
+    assert act2 == InputAction.None;
+    assert usage.is_some();
+}
+
+test "parse_cli_args parses --save-history" {
+    let a = parse_cli_args(["room", "--save-history"])?;
+    assert a.save_history;
+}
