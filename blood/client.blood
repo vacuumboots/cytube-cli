@@ -25,6 +25,7 @@ pub struct ClientOptions {
     pub no_motd: bool,
     pub log_file: Option<str>,
     pub max_retries: u64,
+    pub require_auth: bool,
 }
 
 fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -74,9 +75,11 @@ fn run_session(
     origin: str,
     auth_cookie: Option<str>,
     log_file: Option<str>,
+    auth_failure_reason: Option<str>,
 ) -> bool needs {
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -114,7 +117,14 @@ fn run_session(
 
     emit_line(log_file.clone(), " ${C_GRN}connected!${C_R}");
     if !state.logged_in {
-        emit_line(log_file.clone(), "${C_D}(guest, read-only)  Use --login NAME to send messages${C_R}");
+        match auth_failure_reason {
+            .Some(reason) => {
+                emit_line(log_file.clone(), "${C_BRED}READ-ONLY MODE:${C_R} ${C_BYEL}${reason}${C_R}");
+            }
+            .None => {
+                emit_line(log_file.clone(), "${C_D}(guest, read-only)  Use --login NAME to send messages${C_R}");
+            }
+        }
     }
 
     let ch = std.sync.Channel.new<str>(64);
@@ -297,6 +307,7 @@ fn run_session(
 pub fn run_client(opts: ClientOptions, backend: str) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -308,19 +319,67 @@ pub fn run_client(opts: ClientOptions, backend: str) -> u8 needs {
     tls.Tls,
 } {
     let auth_cookie: Option<str> = Option.None;
+    let auth_failure_reason: Option<str> = Option.None;
+    let effective_pass = opts.password.clone();
+
     match opts.username {
-        .Some(u) => match opts.password {
-            .Some(p) => {
-                write_stdout("${C_D}Logging in as ${u}...${C_R}");
-                auth_cookie = cytube_http_login(u, p, opts.server);
-                match auth_cookie {
-                    .Some(_) => { emit_line(opts.log_file.clone(), " ${C_GRN}authenticated${C_R}"); }
-                    .None => { emit_line(opts.log_file.clone(), " ${C_BRED}HTTP login failed — connecting as guest${C_R}"); }
+        .Some(u) => {
+            if effective_pass.is_none() {
+                effective_pass = prompt_password_hidden("Password for ${u}: ");
+            }
+            match effective_pass {
+                .None => {
+                    let msg = "Login was requested for '${u}', but no password was provided.";
+                    auth_failure_reason = Option.Some(msg.clone());
+                    emit_line(opts.log_file.clone(), "${C_BYEL}${msg} Connecting as guest.${C_R}");
+                    if opts.require_auth {
+                        emit_line(opts.log_file.clone(), "${C_BRED}Exiting because --require-auth is set.${C_R}");
+                        return 1u8;
+                    }
+                }
+                .Some(init_pw) => {
+                    let cur_pw = init_pw;
+                    while true {
+                        write_stdout("${C_D}Logging in as ${u}...${C_R}");
+                        auth_cookie = cytube_http_login(u, cur_pw, opts.server);
+                        match auth_cookie {
+                            .Some(_) => {
+                                auth_failure_reason = Option.None;
+                                emit_line(opts.log_file.clone(), " ${C_GRN}authenticated${C_R}");
+                                break;
+                            }
+                            .None => {
+                                auth_failure_reason = Option.Some("HTTP login failed. Connected as guest.");
+                                emit_line(opts.log_file.clone(), " ${C_BRED}authentication failed${C_R}");
+                                emit_line(opts.log_file.clone(), "${C_BRED}WARNING: Read-only mode — authentication did not succeed.${C_R}");
+                                if prompt_yes_no("${C_BYEL}Retry login with a different password? [y/N]: ${C_R}") {
+                                    match prompt_password_hidden("Password for ${u}: ") {
+                                        .Some(new_pw) => {
+                                            cur_pw = new_pw;
+                                            continue;
+                                        }
+                                        .None => {
+                                            emit_line(opts.log_file.clone(), "${C_BYEL}Empty password entered; staying in guest mode.${C_R}");
+                                        }
+                                    }
+                                }
+                                if opts.require_auth {
+                                    emit_line(opts.log_file.clone(), "${C_BRED}Exiting because --require-auth is set.${C_R}");
+                                    return 1u8;
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            .None => {}
         }
-        .None => {}
+        .None => {
+            if opts.require_auth {
+                emit_line(opts.log_file.clone(), "${C_BRED}--require-auth requires credentials (use --login, env vars, or ~/.cytube_creds).${C_R}");
+                return 1u8;
+            }
+        }
     }
 
     let current_backend = backend.clone();
@@ -361,6 +420,7 @@ pub fn run_client(opts: ClientOptions, backend: str) -> u8 needs {
             opts.server,
             auth_cookie.clone(),
             opts.log_file.clone(),
+            auth_failure_reason.clone(),
         );
         if ok {
             delay_ms = RECONNECT_BASE_MS;

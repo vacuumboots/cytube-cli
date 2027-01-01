@@ -222,3 +222,92 @@ pub fn cytube_http_login(username: str, password: str, server: str) -> Option<st
     let set_cookies = post_resp.headers.get_all("set-cookie");
     extract_auth_cookie(set_cookies.view_of())
 }
+
+/// Return true if an octal Unix permission string (e.g. "644", "0640") grants group or other access.
+pub fn creds_mode_is_too_open(mode_octal: str) -> bool {
+    let s = mode_octal.trim().clone();
+    if s.len() < 3 {
+        return false;
+    }
+    let group_ch = s.byte(s.len() - 2);
+    let other_ch = s.byte(s.len() - 1);
+    group_ch != 48u8 || other_ch != 48u8
+}
+
+/// Check ~/.cytube_creds permissions and return a warning if group/world-readable.
+pub fn check_creds_permissions(path: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("stat");
+    cmd.args.push("-c");
+    cmd.args.push("%a");
+    cmd.args.push(path.clone());
+    let out_opt: Option<std.sys.Output> = try std.sys.Process.run(cmd);
+    let mode_str = match out_opt {
+        .Some(out) => out.stdout,
+        .None => {
+            // macOS / BSD fallback
+            let cmd2 = std.sys.command("stat");
+            cmd2.args.push("-f");
+            cmd2.args.push("%Lp");
+            cmd2.args.push(path.clone());
+            let out2: Option<std.sys.Output> = try std.sys.Process.run(cmd2);
+            match out2 {
+                .Some(o) => o.stdout,
+                .None => "",
+            }
+        }
+    };
+    let trimmed = mode_str.trim().clone();
+    if !trimmed.is_empty() && creds_mode_is_too_open(trimmed) {
+        Option.Some("Warning: ${path} has permissions ${trimmed} (group/world accessible); run: chmod 600 ${path}")
+    } else {
+        Option.None
+    }
+}
+
+/// Prompt for a hidden password via /dev/tty (returns None if non-interactive or empty).
+pub fn prompt_password_hidden(prompt: str) -> Option<str> needs { std.sys.Stdio, std.sys.Process } {
+    let check_tty = std.sys.command("sh");
+    check_tty.args.push("-c");
+    check_tty.args.push("test -r /dev/tty && test -w /dev/tty");
+    let tty_ok: Option<std.sys.Output> = try std.sys.Process.run(check_tty);
+    if tty_ok.is_none() {
+        return Option.None;
+    }
+    let pb = std.bytes.of_str(prompt);
+    try { std.sys.Stdio.write_out(pb.view_of())?; } catch { _ => {} }
+    let cmd = std.sys.command("sh");
+    cmd.args.push("-c");
+    cmd.args.push("stty -echo </dev/tty 2>/dev/null; IFS= read -r pw </dev/tty; rc=$$?; stty echo </dev/tty 2>/dev/null; printf '\\n' >/dev/tty; printf '%s' \"$$pw\"; exit $$rc");
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd);
+    match res {
+        .Some(out) => {
+            let pw = out.stdout.trim().clone();
+            if pw.is_empty() { Option.None } else { Option.Some(pw) }
+        }
+        .None => Option.None,
+    }
+}
+
+/// Prompt a yes/no question via /dev/tty (returns false if non-interactive or not y/yes).
+pub fn prompt_yes_no(prompt: str) -> bool needs { std.sys.Stdio, std.sys.Process } {
+    let check_tty = std.sys.command("sh");
+    check_tty.args.push("-c");
+    check_tty.args.push("test -r /dev/tty && test -w /dev/tty");
+    let tty_ok: Option<std.sys.Output> = try std.sys.Process.run(check_tty);
+    if tty_ok.is_none() {
+        return false;
+    }
+    let pb = std.bytes.of_str(prompt);
+    try { std.sys.Stdio.write_out(pb.view_of())?; } catch { _ => {} }
+    let cmd = std.sys.command("sh");
+    cmd.args.push("-c");
+    cmd.args.push("IFS= read -r ans </dev/tty; printf '%s' \"$$ans\"");
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd);
+    match res {
+        .Some(out) => {
+            let ans = out.stdout.trim().lower();
+            ans == "y" || ans == "yes"
+        }
+        .None => false,
+    }
+}
