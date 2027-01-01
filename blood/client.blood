@@ -233,6 +233,44 @@ fn run_session(
                                 state.should_reconnect = false;
                                 disconnected = true;
                             }
+                            .Search(query) => {
+                                let disk_lines: Vec<str> = [];
+                                match log_file {
+                                    .Some(p) => {
+                                        let content_opt: Option<str> = try std.sys.Fs.read_text(p);
+                                        match content_opt {
+                                            .Some(txt) => {
+                                                let ls = txt.lines();
+                                                let li: u64 = 0;
+                                                while li < ls.len() {
+                                                    disk_lines.push(ls[li].clone());
+                                                    li = li + 1;
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                    .None => {}
+                                }
+                                let matches = if !disk_lines.is_empty() {
+                                    search_lines(disk_lines.view_of(), query.clone())
+                                } else {
+                                    search_lines(state.history.view_of(), query.clone())
+                                };
+                                if matches.is_empty() {
+                                    println_out("${C_D}No matches for '${query}'${C_R}");
+                                } else {
+                                    let max_show: u64 = 30;
+                                    let total = matches.len();
+                                    let start = if total > max_show { total - max_show } else { 0u64 };
+                                    println_out("${C_D}── ${std.text.show(total)} match(es) for '${query}' ──${C_R}");
+                                    let mi = start;
+                                    while mi < total {
+                                        println_out(matches[mi].clone());
+                                        mi = mi + 1;
+                                    }
+                                }
+                            }
                             .SendChat(text) => {
                                 let frame = encode_chat_msg(text);
                                 let dl = std.sys.Clock.now() + 5_000_000_000u64;
@@ -312,7 +350,10 @@ fn run_session(
                                                 _ => ts_local(cur_ms),
                                             };
                                             match apply_event(mut state, chat_ev, ts_str) {
-                                                .Some(line) => { emit_line(log_file.clone(), line); }
+                                                .Some(line) => {
+                                                    record_history(mut state, line.clone());
+                                                    emit_line(log_file.clone(), line);
+                                                }
                                                 .None => {}
                                             }
                                             match mention_info {

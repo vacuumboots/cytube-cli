@@ -42,8 +42,11 @@ pub enum ChatEvent {
 pub enum InputAction {
     None,
     SendChat(str),
+    Search(str),
     Quit,
 }
+
+pub const HISTORY_MAX: u64 = 500;
 
 pub fn encode_sio_connect() -> str {
     "40"
@@ -286,6 +289,7 @@ pub struct ChatState {
     pub running: bool,
     pub should_reconnect: bool,
     pub users: Vec<str>,
+    pub history: Vec<str>,
 }
 
 pub fn ChatState.new(
@@ -305,6 +309,7 @@ pub fn ChatState.new(
             running: true,
             should_reconnect: true,
             users: [],
+            history: [],
         }
 }
 
@@ -356,6 +361,57 @@ pub fn is_mention_for_user(self_user: Option<str>, sender: str, msg: str) -> boo
             }
         }
     }
+}
+
+/// Record a plain-text line into the bounded in-session history buffer.
+pub fn record_history(mut state: ChatState, line: str) {
+    let plain = strip_control(line).trim().clone();
+    if plain.is_empty() {
+        return;
+    }
+    if state.history.len() >= HISTORY_MAX {
+        let trimmed: Vec<str> = [];
+        let i: u64 = 1;
+        while i < state.history.len() {
+            trimmed.push(state.history[i].clone());
+            i = i + 1;
+        }
+        state.history = trimmed;
+    }
+    state.history.push(move plain);
+}
+
+/// Case-insensitive substring search across lines.
+pub fn search_lines(lines: [str], query: str) -> Vec<str> {
+    let out: Vec<str> = [];
+    let q = query.trim().lower();
+    if q.is_empty() {
+        return out;
+    }
+    let i: u64 = 0;
+    while i < lines.len() {
+        if lines[i].lower().contains(q) {
+            out.push(lines[i].clone());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn parse_small_u64(s: str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() { return Option.None; }
+    let raw = std.bytes.of_str(t);
+    let bytes = raw.view_of();
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48u8 || b > 57u8 { return Option.None; }
+        acc = acc * 10u64 + (b - 48u8).to_u64();
+        i = i + 1;
+    }
+    Option.Some(acc)
 }
 
 fn add_unique_user(mut users: Vec<str>, name: str) {
@@ -505,9 +561,36 @@ pub fn apply_input_line(mut state: ChatState, raw_line: str) -> (Option<str>, In
             );
         } else if cmd == "/help" {
             return (
-                Option.Some("${C_D}Commands: /quit, /names, /help  ──  Type anything else to chat${C_R}"),
+                Option.Some("${C_D}Commands: /quit, /names, /history [N], /search <text>, /help  ──  Type anything else to chat${C_R}"),
                 InputAction.None,
             );
+        } else if cmd == "/history" {
+            if state.history.is_empty() {
+                return (Option.Some("${C_D}No chat history yet${C_R}"), InputAction.None);
+            }
+            let count: u64 = 20;
+            if trimmed.len() > 8u64 {
+                match parse_small_u64(trimmed[8..trimmed.len()]) {
+                    .Some(n) => { if n > 0u64 { count = n; } }
+                    .None => {}
+                }
+            }
+            let total = state.history.len();
+            let start = if total > count { total - count } else { 0u64 };
+            let slice: Vec<str> = [];
+            slice.push("${C_D}── last ${std.text.show(total - start)} messages ──${C_R}");
+            let i = start;
+            while i < total {
+                slice.push(state.history[i].clone());
+                i = i + 1;
+            }
+            return (Option.Some(std.text.join(slice, "\n")), InputAction.None);
+        } else if cmd == "/search" {
+            let query = if trimmed.len() > 7u64 { trimmed[7..trimmed.len()].trim().clone() } else { "" };
+            if query.is_empty() {
+                return (Option.Some("${C_D}Usage: /search <text>${C_R}"), InputAction.None);
+            }
+            return (Option.None, InputAction.Search(query));
         } else if cmd == "/names" {
             if state.users.is_empty() {
                 return (Option.Some("${C_D}No user list available yet${C_R}"), InputAction.None);
