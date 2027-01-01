@@ -414,7 +414,7 @@ pub fn apply_event(mut state: ChatState, ev: ChatEvent, ts_str: str) -> Option<s
         .NeedPassword => {
             state.running = false;
             state.should_reconnect = false;
-            Option.Some("${C_BYEL}Channel requires a password. Use --password${C_R}")
+            Option.Some("${C_BYEL}Channel requires a room password (room passwords are not yet supported)${C_R}")
         }
         .SetUserList(names) => {
             state.users.clear();

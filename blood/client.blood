@@ -2,6 +2,18 @@ namespace cytube_cli;
 
 pub const RECONNECT_BASE_MS: i64 = 1_000;
 pub const RECONNECT_MAX_MS: i64 = 30_000;
+pub const RECONNECT_MAX_RETRIES: u64 = 5;
+
+/// Compute next exponential backoff delay in milliseconds, capped at RECONNECT_MAX_MS.
+pub fn next_reconnect_delay_ms(delay_ms: i64) -> i64 {
+    let next = delay_ms * 2i64;
+    if next > RECONNECT_MAX_MS { RECONNECT_MAX_MS } else { next }
+}
+
+/// Return true when retry count exceeds max_retries (0 means unlimited).
+pub fn reconnect_exhausted(retries: u64, max_retries: u64) -> bool {
+    max_retries > 0u64 && retries > max_retries
+}
 
 pub struct ClientOptions {
     pub channel: str,
@@ -12,6 +24,7 @@ pub struct ClientOptions {
     pub hide_usercount: bool,
     pub no_motd: bool,
     pub log_file: Option<str>,
+    pub max_retries: u64,
 }
 
 fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -281,7 +294,7 @@ fn run_session(
 }
 
 /// Authenticate via HTTP (if credentials provided) and run the reconnect loop.
-pub fn run_client(opts: ClientOptions, backend: str) needs {
+pub fn run_client(opts: ClientOptions, backend: str) -> u8 needs {
     std.sys.Stdio,
     std.sys.Fs,
     std.sys.Net,
@@ -310,7 +323,7 @@ pub fn run_client(opts: ClientOptions, backend: str) needs {
         .None => {}
     }
 
-    let ws_url = backend_to_ws_url(backend);
+    let current_backend = backend.clone();
     let state = ChatState.new(
         opts.channel,
         opts.username,
@@ -320,7 +333,27 @@ pub fn run_client(opts: ClientOptions, backend: str) needs {
     );
 
     let delay_ms = RECONNECT_BASE_MS;
+    let retries: u64 = 0;
+    let exit_code: u8 = 0u8;
+    let first_attempt = true;
+
     while state.running {
+        if !first_attempt {
+            // Re-resolve backend in case cytu.be migrated the channel to another server.
+            let fresh_res = try { resolve_server(opts.channel, opts.server)? };
+            match fresh_res {
+                .Ok(fresh_url) => {
+                    if fresh_url != current_backend {
+                        current_backend = fresh_url;
+                        emit_line(opts.log_file.clone(), "${C_D}backend: ${current_backend}${C_R}");
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        first_attempt = false;
+
+        let ws_url = backend_to_ws_url(current_backend);
         write_stdout("${C_D}Connecting...${C_R}");
         let ok = run_session(
             mut state,
@@ -331,16 +364,35 @@ pub fn run_client(opts: ClientOptions, backend: str) needs {
         );
         if ok {
             delay_ms = RECONNECT_BASE_MS;
+            retries = 0;
         }
         if !state.should_reconnect || !state.running {
             break;
         }
-        let secs = delay_ms / 1_000i64;
-        emit_line(opts.log_file.clone(), "${C_D}Reconnecting in ${std.text.show(secs)}s...${C_R}");
-        std.sys.Clock.sleep(std.time.millis(delay_ms));
-        delay_ms = delay_ms * 2i64;
-        if delay_ms > RECONNECT_MAX_MS {
-            delay_ms = RECONNECT_MAX_MS;
+        if ok {
+            emit_line(opts.log_file.clone(), "${C_BYEL}Disconnected from server.${C_R}");
         }
+        retries = retries + 1;
+        if reconnect_exhausted(retries, opts.max_retries) {
+            emit_line(
+                opts.log_file.clone(),
+                "${C_BRED}Reconnect failed after ${std.text.show(opts.max_retries)} retries.${C_R}",
+            );
+            exit_code = 1u8;
+            break;
+        }
+        let secs = delay_ms / 1_000i64;
+        let attempt_label = if opts.max_retries > 0u64 {
+            " (attempt ${std.text.show(retries)}/${std.text.show(opts.max_retries)})"
+        } else {
+            " (attempt ${std.text.show(retries)})"
+        };
+        emit_line(
+            opts.log_file.clone(),
+            "${C_D}Reconnecting in ${std.text.show(secs)}s...${attempt_label}${C_R}",
+        );
+        std.sys.Clock.sleep(std.time.millis(delay_ms));
+        delay_ms = next_reconnect_delay_ms(delay_ms);
     }
+    exit_code
 }
