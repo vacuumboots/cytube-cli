@@ -36,7 +36,13 @@ fn write_stdout(s: str) needs { std.sys.Stdio } {
 }
 
 fn println_out(s: str) needs { std.sys.Stdio } {
-    write_stdout("${s}\n");
+    write_stdout("\r\x1b[K${s}\n");
+}
+
+fn draw_prompt(logged_in: bool) needs { std.sys.Stdio } {
+    if logged_in {
+        write_stdout("${C_D}> ${C_R}");
+    }
 }
 
 fn append_log(log_path: Option<str>, line: str) needs { std.sys.Fs } {
@@ -227,6 +233,9 @@ fn run_session(
                             .Some(msg) => { emit_line(log_file.clone(), msg); }
                             .None => {}
                         }
+                        if state.running && !disconnected {
+                            draw_prompt(state.logged_in);
+                        }
                         match action {
                             .Quit => {
                                 state.running = false;
@@ -373,6 +382,7 @@ fn run_session(
                                                 .Some(line) => {
                                                     record_history(mut state, line.clone());
                                                     emit_line(log_file.clone(), line);
+                                                    draw_prompt(state.logged_in);
                                                 }
                                                 .None => {}
                                             }
