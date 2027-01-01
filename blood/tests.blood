@@ -289,3 +289,20 @@ test "NeedPassword message does not tell user to pass account --password" {
         .None => { assert false; }
     }
 }
+
+test "creds_mode_is_too_open flags group and world permissions" {
+    assert !creds_mode_is_too_open("600");
+    assert !creds_mode_is_too_open("400");
+    assert !creds_mode_is_too_open("0600");
+    assert creds_mode_is_too_open("644");
+    assert creds_mode_is_too_open("640");
+    assert creds_mode_is_too_open("604");
+    assert creds_mode_is_too_open("777");
+}
+
+test "parse_cli_args parses --require-auth" {
+    let a = parse_cli_args(["room", "--login", "alice", "--require-auth"])?;
+    assert a.require_auth;
+    let b = parse_cli_args(["room"])?;
+    assert !b.require_auth;
+}

@@ -12,6 +12,7 @@ pub struct CliArgs {
     pub no_motd: bool,
     pub log_file: Option<str>,
     pub max_retries: u64,
+    pub require_auth: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -48,6 +49,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let no_motd = false;
     let log_file: Option<str> = Option.None;
     let max_retries: u64 = RECONNECT_MAX_RETRIES;
+    let require_auth = false;
     let show_help = false;
     let show_version = false;
 
@@ -64,6 +66,8 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             hide_usercount = true;
         } else if a == "--no-motd" {
             no_motd = true;
+        } else if a == "--require-auth" {
+            require_auth = true;
         } else if a == "--server" {
             if i + 1 >= args.len() { fail CliError.MissingValue("--server"); }
             i = i + 1;
@@ -110,6 +114,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
         no_motd: no_motd,
         log_file: log_file,
         max_retries: max_retries,
+        require_auth: require_auth,
         show_help: show_help,
         show_version: show_version,
     }
@@ -137,6 +142,7 @@ options:
   --version             print version
   --log FILE            Log all chat messages to a file
   --max-retries N       Max reconnect attempts after disconnect (default: 5, 0 = unlimited)
+  --require-auth        Exit with error instead of falling back to guest mode if login fails
 "
 }
 
@@ -217,9 +223,15 @@ pub fn main() -> u8 {
         let (creds_user, creds_pass) = match std.sys.Env.var_non_empty("HOME") {
             .Some(home) => {
                 let cred_path = std.path.join(home, ".cytube_creds");
-                let creds_opt: Option<str> = try std.sys.Fs.read_text(cred_path);
+                let creds_opt: Option<str> = try std.sys.Fs.read_text(cred_path.clone());
                 match creds_opt {
-                    .Some(c) => parse_creds_content(c),
+                    .Some(c) => {
+                        match check_creds_permissions(cred_path) {
+                            .Some(perm_warn) => { std.sys.Stdio.eprintln(perm_warn); }
+                            .None => {}
+                        }
+                        parse_creds_content(c)
+                    }
                     .None => (Option.None<str>, Option.None<str>),
                 }
             }
@@ -264,6 +276,7 @@ pub fn main() -> u8 {
             no_motd: args.no_motd,
             log_file: args.log_file,
             max_retries: args.max_retries,
+            require_auth: args.require_auth,
         };
         run_client(opts, backend)
     }
