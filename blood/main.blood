@@ -11,6 +11,7 @@ pub struct CliArgs {
     pub hide_usercount: bool,
     pub no_motd: bool,
     pub log_file: Option<str>,
+    pub max_retries: u64,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -22,6 +23,21 @@ pub enum CliError {
     UnknownFlag(str),
 }
 
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return Option.None; }
+    let raw = std.bytes.of_str(s);
+    let bytes = raw.view_of();
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48u8 || b > 57u8 { return Option.None; }
+        acc = acc * 10u64 + (b - 48u8).to_u64();
+        i = i + 1;
+    }
+    Option.Some(acc)
+}
+
 pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let channel = "";
     let server = "https://cytu.be";
@@ -31,6 +47,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let hide_usercount = false;
     let no_motd = false;
     let log_file: Option<str> = Option.None;
+    let max_retries: u64 = RECONNECT_MAX_RETRIES;
     let show_help = false;
     let show_version = false;
 
@@ -63,6 +80,14 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             if i + 1 >= args.len() { fail CliError.MissingValue("--log"); }
             i = i + 1;
             log_file = Option.Some(args[i].clone());
+        } else if a == "--max-retries" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--max-retries"); }
+            i = i + 1;
+            let parsed_n = parse_u64_strict(args[i]);
+            match parsed_n {
+                .Some(n) => { max_retries = n; }
+                .None => { fail CliError.MissingValue("--max-retries (expected integer)"); }
+            }
         } else if a.starts_with("-") {
             fail CliError.UnknownFlag(a.clone());
         } else if channel.is_empty() {
@@ -84,6 +109,7 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
         hide_usercount: hide_usercount,
         no_motd: no_motd,
         log_file: log_file,
+        max_retries: max_retries,
         show_help: show_help,
         show_version: show_version,
     }
@@ -110,6 +136,7 @@ options:
   --no-motd             Hide MOTD banner
   --version             print version
   --log FILE            Log all chat messages to a file
+  --max-retries N       Max reconnect attempts after disconnect (default: 5, 0 = unlimited)
 "
 }
 
@@ -236,8 +263,8 @@ pub fn main() -> u8 {
             hide_usercount: args.hide_usercount,
             no_motd: args.no_motd,
             log_file: args.log_file,
+            max_retries: args.max_retries,
         };
-        run_client(opts, backend);
-        0u8
+        run_client(opts, backend)
     }
 }

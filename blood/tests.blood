@@ -254,3 +254,38 @@ test "parse_cli_args parses flags and positional channel" {
     assert parsed.no_motd;
     assert parsed.log_file == Option.Some("chat.log");
 }
+
+test "next_reconnect_delay_ms doubles and caps at 30s" {
+    assert next_reconnect_delay_ms(1_000) == 2_000;
+    assert next_reconnect_delay_ms(2_000) == 4_000;
+    assert next_reconnect_delay_ms(16_000) == 30_000;
+    assert next_reconnect_delay_ms(30_000) == 30_000;
+}
+
+test "reconnect_exhausted respects max_retries and unlimited mode" {
+    assert !reconnect_exhausted(1, 5);
+    assert !reconnect_exhausted(5, 5);
+    assert reconnect_exhausted(6, 5);
+    assert !reconnect_exhausted(999, 0);
+}
+
+test "parse_cli_args parses --max-retries" {
+    let args = parse_cli_args(["room", "--max-retries", "3"])?;
+    assert args.max_retries == 3;
+    let unlimited = parse_cli_args(["room", "--max-retries", "0"])?;
+    assert unlimited.max_retries == 0;
+}
+
+test "NeedPassword message does not tell user to pass account --password" {
+    let st = ChatState.new("room", Option.None, false, false, false);
+    let out = apply_event(mut st, ChatEvent.NeedPassword, "12:00");
+    assert !st.running;
+    assert !st.should_reconnect;
+    match out {
+        .Some(msg) => {
+            assert msg.contains("room password");
+            assert !msg.contains("--password");
+        }
+        .None => { assert false; }
+    }
+}
