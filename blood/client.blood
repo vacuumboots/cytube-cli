@@ -1,0 +1,346 @@
+namespace cytube_cli;
+
+pub const RECONNECT_BASE_MS: i64 = 1_000;
+pub const RECONNECT_MAX_MS: i64 = 30_000;
+
+pub struct ClientOptions {
+    pub channel: str,
+    pub server: str,
+    pub username: Option<str>,
+    pub password: Option<str>,
+    pub hide_joins: bool,
+    pub hide_usercount: bool,
+    pub no_motd: bool,
+    pub log_file: Option<str>,
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let raw = std.bytes.of_str(s);
+    try { std.sys.Stdio.write_out(raw.view_of())? } catch { _ => {} }
+}
+
+fn println_out(s: str) needs { std.sys.Stdio } {
+    write_stdout("${s}\n");
+}
+
+fn append_log(log_path: Option<str>, line: str) needs { std.sys.Fs } {
+    match log_path {
+        .None => {}
+        .Some(path) => {
+            let plain = "${strip_control(line)}\n";
+            let raw = std.bytes.of_str(plain);
+            let fd_opt: Option<std.os.Fd> = try std.sys.Fs.open(path, .Append);
+            match fd_opt {
+                .Some(fd) => {
+                    try { std.sys.Fs.write_all(fd, raw.view_of())?; } catch { _ => {} }
+                    std.sys.Fs.close_quiet(move fd);
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+fn emit_line(log_path: Option<str>, line: str) needs { std.sys.Stdio, std.sys.Fs } {
+    println_out(line);
+    append_log(log_path, line);
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// Run one WebSocket session until disconnect, /quit, kick, or transport error.
+fn run_session(
+    mut state: ChatState,
+    ws_url: str,
+    origin: str,
+    auth_cookie: Option<str>,
+    log_file: Option<str>,
+) -> bool needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    tls.Tls,
+} {
+    let headers: Vec<(str, str)> = [];
+    headers.push(("Origin", origin.clone()));
+    match auth_cookie {
+        .Some(tok) => { headers.push(("Cookie", "auth=${tok}")); }
+        .None => {}
+    }
+
+    let is_insecure = ws_url.starts_with("ws://");
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: is_insecure,
+        allow_private_ips: true,
+        connect_timeout_ms: 15_000u64,
+        client: http.WsClientConfig {},
+    };
+
+    let conn_res = try {
+        http.WsConn.connect(ws_url, headers.view_of(), Option.None, dial_cfg)?
+    };
+    let conn = match conn_res {
+        .Ok(c) => c,
+        .Err(_) => {
+            emit_line(log_file.clone(), " ${C_BRED}failed to connect via WebSocket${C_R}");
+            return false;
+        }
+    };
+
+    emit_line(log_file.clone(), " ${C_GRN}connected!${C_R}");
+    if !state.logged_in {
+        emit_line(log_file.clone(), "${C_D}(guest, read-only)  Use --login NAME to send messages${C_R}");
+    }
+
+    let ch = std.sync.Channel.new<str>(64);
+    let sink = ch.sink();
+    let stop_reader = std.sync.Atomic.new<bool>(false);
+    let mut_conn = conn;
+
+    let session_ok = scope {
+        let reader_task = fork {
+            let buf = std.bytes.Bytes.with_capacity(256);
+            let pending = "";
+            while !stop_reader.load(.Acquire) {
+                buf.clear();
+                let n_res = try { std.sys.Stdio.read_in(mut buf)? };
+                match n_res {
+                    .Ok(n) => {
+                        if n == 0 {
+                            // EOF on stdin (e.g. non-interactive / piped); stop reader, keep listening
+                            break;
+                        }
+                        let chunk = buf.to_str() ?? "";
+                        pending = "${pending}${chunk}";
+                        while true {
+                            let nl_opt: Option<u64> = try pending.find("\n");
+                            match nl_opt {
+                                .Some(pos) => {
+                                    let line = pending[0..pos].clone();
+                                    let next_start = pos + 1;
+                                    pending = if next_start < pending.len() {
+                                        pending[next_start..pending.len()].clone()
+                                    } else {
+                                        ""
+                                    };
+                                    let _ = sink.try_send(move line);
+                                }
+                                .None => { break; }
+                            }
+                        }
+                    }
+                    .Err(_) => { break; }
+                }
+            }
+            std.sync.Sink.close(sink);
+        };
+
+        let joined = false;
+        let disconnected = false;
+
+        while state.running && !disconnected {
+            // 1. Drain any user input lines from stdin channel
+            while state.running {
+                match ch.try_recv() {
+                    .Ok(line) => {
+                        let (out_opt, action) = apply_input_line(mut state, line);
+                        match out_opt {
+                            .Some(msg) => { emit_line(log_file.clone(), msg); }
+                            .None => {}
+                        }
+                        match action {
+                            .Quit => {
+                                state.running = false;
+                                state.should_reconnect = false;
+                                disconnected = true;
+                            }
+                            .SendChat(text) => {
+                                let frame = encode_chat_msg(text);
+                                let dl = std.sys.Clock.now() + 5_000_000_000u64;
+                                try {
+                                    mut_conn.send_text(frame, dl)?;
+                                } catch {
+                                    _ => {
+                                        emit_line(log_file.clone(), "${C_BRED}Failed to send message (disconnected?)${C_R}");
+                                        disconnected = true;
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .Err(_) => { break; }
+                }
+            }
+
+            if !state.running || disconnected {
+                break;
+            }
+
+            // 2. Poll next WebSocket event with a 100ms deadline so input stays responsive
+            let dl = std.sys.Clock.now() + 100_000_000u64;
+            let ev_res = try { mut_conn.next_event(dl)? };
+            match ev_res {
+                .Ok(opt_ev) => match opt_ev {
+                    .Some(ws_ev) => match ws_ev {
+                        .Opened { protocol: _ } => {}
+                        .Message(msg) => match msg {
+                            .Text(raw) => {
+                                let pkt = parse_eio_packet(raw);
+                                match pkt {
+                                    .Open { sid: _, ping_interval_ms: _, ping_timeout_ms: _ } => {
+                                        let send_dl = std.sys.Clock.now() + 5_000_000_000u64;
+                                        try { mut_conn.send_text(encode_sio_connect(), send_dl)?; } catch { _ => { disconnected = true; } }
+                                    }
+                                    .Ping => {
+                                        let send_dl = std.sys.Clock.now() + 5_000_000_000u64;
+                                        try { mut_conn.send_text(encode_eio_pong(), send_dl)?; } catch { _ => { disconnected = true; } }
+                                    }
+                                    .Close => {
+                                        disconnected = true;
+                                    }
+                                    .Message(sio) => match sio {
+                                        .Connect(_) => {
+                                            if !joined {
+                                                let join_frame = encode_join_channel(state.channel);
+                                                let send_dl = std.sys.Clock.now() + 5_000_000_000u64;
+                                                try {
+                                                    mut_conn.send_text(join_frame, send_dl)?;
+                                                    joined = true;
+                                                } catch {
+                                                    _ => { disconnected = true; }
+                                                }
+                                            }
+                                        }
+                                        .Disconnect => {
+                                            disconnected = true;
+                                        }
+                                        .Event { name, payload } => {
+                                            let cur_ms = wall_ms();
+                                            let chat_ev = decode_chat_event(name, payload, cur_ms);
+                                            let ts_str = match chat_ev {
+                                                .ChatMsg { username: _, msg: _, meta_class: _, time_ms } => ts_local(time_ms),
+                                                _ => ts_local(cur_ms),
+                                            };
+                                            match apply_event(mut state, chat_ev, ts_str) {
+                                                .Some(line) => { emit_line(log_file.clone(), line); }
+                                                .None => {}
+                                            }
+                                        }
+                                        .Other(_) => {}
+                                    }
+                                    .Pong => {}
+                                    .Noop => {}
+                                    .Unknown(_) => {}
+                                }
+                            }
+                            .Binary(_) => {}
+                        }
+                        .Ping(_) => {}
+                        .Pong(_) => {}
+                        .Closed(_) => {
+                            disconnected = true;
+                        }
+                    }
+                    .None => {}
+                }
+                .Err(err) => {
+                    // Timeout from the 100ms poll deadline is expected; anything else disconnects
+                    match err {
+                        .Transport(fe) => match fe {
+                            .Timeout => {}
+                            _ => { disconnected = true; }
+                        }
+                        .Protocol(_) => { disconnected = true; }
+                    }
+                }
+            }
+        }
+
+        stop_reader.store(true, .Release);
+        std.tasks.Task.cancel(move reader_task);
+        true
+    };
+
+    mut_conn.close(http.WsClose.normal(), 1_000u64);
+    std.sync.Sink.release(move sink);
+    std.sync.Channel.release(move ch);
+    session_ok
+}
+
+/// Authenticate via HTTP (if credentials provided) and run the reconnect loop.
+pub fn run_client(opts: ClientOptions, backend: str) needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+    http.HostLookup,
+    http.Client,
+    tls.Tls,
+} {
+    let auth_cookie: Option<str> = Option.None;
+    match opts.username {
+        .Some(u) => match opts.password {
+            .Some(p) => {
+                write_stdout("${C_D}Logging in as ${u}...${C_R}");
+                auth_cookie = cytube_http_login(u, p, opts.server);
+                match auth_cookie {
+                    .Some(_) => { emit_line(opts.log_file.clone(), " ${C_GRN}authenticated${C_R}"); }
+                    .None => { emit_line(opts.log_file.clone(), " ${C_BRED}HTTP login failed — connecting as guest${C_R}"); }
+                }
+            }
+            .None => {}
+        }
+        .None => {}
+    }
+
+    let ws_url = backend_to_ws_url(backend);
+    let state = ChatState.new(
+        opts.channel,
+        opts.username,
+        opts.hide_joins,
+        opts.hide_usercount,
+        opts.no_motd,
+    );
+
+    let delay_ms = RECONNECT_BASE_MS;
+    while state.running {
+        write_stdout("${C_D}Connecting...${C_R}");
+        let ok = run_session(
+            mut state,
+            ws_url,
+            opts.server,
+            auth_cookie.clone(),
+            opts.log_file.clone(),
+        );
+        if ok {
+            delay_ms = RECONNECT_BASE_MS;
+        }
+        if !state.should_reconnect || !state.running {
+            break;
+        }
+        let secs = delay_ms / 1_000i64;
+        emit_line(opts.log_file.clone(), "${C_D}Reconnecting in ${std.text.show(secs)}s...${C_R}");
+        std.sys.Clock.sleep(std.time.millis(delay_ms));
+        delay_ms = delay_ms * 2i64;
+        if delay_ms > RECONNECT_MAX_MS {
+            delay_ms = RECONNECT_MAX_MS;
+        }
+    }
+}
