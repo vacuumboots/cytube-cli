@@ -306,3 +306,39 @@ test "parse_cli_args parses --require-auth" {
     let b = parse_cli_args(["room"])?;
     assert !b.require_auth;
 }
+
+test "is_mention matches case-insensitively on word boundaries" {
+    assert is_mention("hey @alice check this", "alice");
+    assert is_mention("HEY @ALICE!", "alice");
+    assert is_mention("@alice", "alice");
+    assert !is_mention("hello @alice2", "alice");
+    assert !is_mention("hello @malice", "alice");
+    assert !is_mention("email foo@alice.com", "alice");
+    assert !is_mention("hello", "");
+}
+
+test "is_mention_for_user suppresses self-mentions" {
+    assert is_mention_for_user(Option.Some("Alice"), "Bob", "yo @alice!");
+    assert !is_mention_for_user(Option.Some("Alice"), "alice", "testing @alice");
+    assert !is_mention_for_user(Option.None, "Bob", "yo @alice");
+}
+
+test "apply_event highlights @mentions for logged-in user" {
+    let st = ChatState.new("room", Option.Some("Alice"), false, false, false);
+    let out = apply_event(mut st, ChatEvent.ChatMsg {
+        username: "Bob",
+        msg: "hi @alice!",
+        meta_class: "",
+        time_ms: 0,
+    }, "12:00");
+    match out {
+        .Some(line) => { assert line.contains(C_BYEL); }
+        .None => { assert false; }
+    }
+}
+
+test "parse_cli_args parses --notify and --bell" {
+    let a = parse_cli_args(["room", "--notify", "--bell"])?;
+    assert a.notify;
+    assert a.bell;
+}

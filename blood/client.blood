@@ -26,6 +26,8 @@ pub struct ClientOptions {
     pub log_file: Option<str>,
     pub max_retries: u64,
     pub require_auth: bool,
+    pub notify: bool,
+    pub bell: bool,
 }
 
 fn write_stdout(s: str) needs { std.sys.Stdio } {
@@ -55,6 +57,46 @@ fn append_log(log_path: Option<str>, line: str) needs { std.sys.Fs } {
     }
 }
 
+fn notify_mention(sender: str, msg: str, desktop: bool, bell: bool) needs { std.sys.Stdio, std.sys.Process } {
+    if !desktop && !bell {
+        return;
+    }
+    let delivered = false;
+    if desktop {
+        let body = msg.trim().clone();
+        if body.is_empty() {
+            body = "(empty message)";
+        } else if body.len() > 200u64 {
+            let cut = body.floor_char_boundary(197u64);
+            body = "${body[0..cut].clone()}...";
+        }
+        let title = "cytube mention from ${sender}";
+        // Try Linux notify-send first
+        let ns = std.sys.command("notify-send");
+        ns.args.push(title.clone());
+        ns.args.push(body.clone());
+        let ns_res: Option<std.sys.Output> = try std.sys.Process.run(ns);
+        if ns_res.is_some() {
+            delivered = true;
+        } else {
+            // Try macOS osascript
+            let esc_body = body.replace("\\", "\\\\").replace("\"", "\\\"");
+            let esc_title = title.replace("\\", "\\\\").replace("\"", "\\\"");
+            let osa = std.sys.command("osascript");
+            osa.args.push("-e");
+            osa.args.push("display notification \"${esc_body}\" with title \"${esc_title}\"");
+            let osa_res: Option<std.sys.Output> = try std.sys.Process.run(osa);
+            if osa_res.is_some() {
+                delivered = true;
+            }
+        }
+    }
+    // Terminal bell if explicitly requested or as fallback when desktop notification is unavailable (e.g. SSH)
+    if bell || (desktop && !delivered) {
+        write_stdout("\x07");
+    }
+}
+
 fn emit_line(log_path: Option<str>, line: str) needs { std.sys.Stdio, std.sys.Fs } {
     println_out(line);
     append_log(log_path, line);
@@ -76,6 +118,8 @@ fn run_session(
     auth_cookie: Option<str>,
     log_file: Option<str>,
     auth_failure_reason: Option<str>,
+    notify_desktop: bool,
+    notify_bell: bool,
 ) -> bool needs {
     std.sys.Stdio,
     std.sys.Fs,
@@ -253,12 +297,28 @@ fn run_session(
                                         .Event { name, payload } => {
                                             let cur_ms = wall_ms();
                                             let chat_ev = decode_chat_event(name, payload, cur_ms);
+                                            let mention_info: Option<(str, str)> = match chat_ev {
+                                                .ChatMsg { username, msg, meta_class: _, time_ms: _ } => {
+                                                    if is_mention_for_user(state.username.clone(), username.clone(), msg.clone()) {
+                                                        Option.Some((username.clone(), msg.clone()))
+                                                    } else {
+                                                        Option.None
+                                                    }
+                                                }
+                                                _ => Option.None,
+                                            };
                                             let ts_str = match chat_ev {
                                                 .ChatMsg { username: _, msg: _, meta_class: _, time_ms } => ts_local(time_ms),
                                                 _ => ts_local(cur_ms),
                                             };
                                             match apply_event(mut state, chat_ev, ts_str) {
                                                 .Some(line) => { emit_line(log_file.clone(), line); }
+                                                .None => {}
+                                            }
+                                            match mention_info {
+                                                .Some((m_user, m_msg)) => {
+                                                    notify_mention(m_user, m_msg, notify_desktop, notify_bell);
+                                                }
                                                 .None => {}
                                             }
                                         }
@@ -421,6 +481,8 @@ pub fn run_client(opts: ClientOptions, backend: str) -> u8 needs {
             auth_cookie.clone(),
             opts.log_file.clone(),
             auth_failure_reason.clone(),
+            opts.notify,
+            opts.bell,
         );
         if ok {
             delay_ms = RECONNECT_BASE_MS;

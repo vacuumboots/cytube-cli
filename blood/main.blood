@@ -13,6 +13,8 @@ pub struct CliArgs {
     pub log_file: Option<str>,
     pub max_retries: u64,
     pub require_auth: bool,
+    pub notify: bool,
+    pub bell: bool,
     pub show_help: bool,
     pub show_version: bool,
 }
@@ -50,6 +52,8 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
     let log_file: Option<str> = Option.None;
     let max_retries: u64 = RECONNECT_MAX_RETRIES;
     let require_auth = false;
+    let notify = false;
+    let bell = false;
     let show_help = false;
     let show_version = false;
 
@@ -68,6 +72,10 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
             no_motd = true;
         } else if a == "--require-auth" {
             require_auth = true;
+        } else if a == "--notify" {
+            notify = true;
+        } else if a == "--bell" {
+            bell = true;
         } else if a == "--server" {
             if i + 1 >= args.len() { fail CliError.MissingValue("--server"); }
             i = i + 1;
@@ -115,6 +123,8 @@ pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
         log_file: log_file,
         max_retries: max_retries,
         require_auth: require_auth,
+        notify: notify,
+        bell: bell,
         show_help: show_help,
         show_version: show_version,
     }
@@ -143,6 +153,8 @@ options:
   --log FILE            Log all chat messages to a file
   --max-retries N       Max reconnect attempts after disconnect (default: 5, 0 = unlimited)
   --require-auth        Exit with error instead of falling back to guest mode if login fails
+  --notify              Desktop notification on @mention (falls back to terminal bell)
+  --bell                Ring terminal bell on @mention
 "
 }
 
@@ -277,6 +289,8 @@ pub fn main() -> u8 {
             log_file: args.log_file,
             max_retries: args.max_retries,
             require_auth: args.require_auth,
+            notify: args.notify,
+            bell: args.bell,
         };
         run_client(opts, backend)
     }
