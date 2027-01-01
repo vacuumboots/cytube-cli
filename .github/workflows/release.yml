@@ -4,14 +4,72 @@ on:
   push:
     tags:
       - "v*"
+      - "V*"
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (for example v0.2.0 or V0.2.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+# A tag push and the matching "release published" event share one group, so
+# they run one after the other instead of racing to publish the same release.
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  resolve:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      sha: ${{ steps.tag.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Resolve tag and its commit
+        id: tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "release" ]; then
+            tag="$RELEASE_TAG"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          else
+            echo "Cannot determine a release tag for event $EVENT_NAME on $REF_NAME" >&2
+            exit 1
+          fi
+          if [[ ! "$tag" =~ ^[vV][0-9] ]]; then
+            echo "Not a version tag (expected v* or V* followed by a digit): '$tag'" >&2
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            git fetch --tags origin
+          fi
+          sha=$(git rev-parse "refs/tags/${tag}^{commit}")
+          echo "Tag $tag points at $sha"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: resolve
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -25,6 +83,8 @@ jobs:
             target: macos-arm64
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
       - name: Install Clang and lld (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang lld
@@ -49,11 +109,14 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.resolve.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -62,10 +125,33 @@ jobs:
       - name: Generate SHA256SUMS.txt
         working-directory: dist
         run: sha256sum cytube-chat-*.tar.gz > SHA256SUMS.txt && cat SHA256SUMS.txt
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create release or upload assets
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
-            --title "cytube-cli ${{ github.ref_name }}" \
-            --generate-notes
+          set -euo pipefail
+          expected=(cytube-chat-linux-x86_64.tar.gz cytube-chat-linux-arm64.tar.gz cytube-chat-macos-arm64.tar.gz SHA256SUMS.txt)
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "Release $TAG already exists; checking its assets."
+            present=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            complete=true
+            for f in "${expected[@]}"; do
+              grep -qxF "$f" <<< "$present" || complete=false
+            done
+            if [ "$complete" = true ]; then
+              # Release binaries are not byte-for-byte reproducible (archive
+              # timestamps), so a release that already has every expected
+              # asset is left alone rather than overwritten.
+              echo "Release $TAG already has all expected assets; nothing to upload."
+              exit 0
+            fi
+            files=()
+            for f in "${expected[@]}"; do files+=("dist/$f"); done
+            gh release upload "$TAG" "${files[@]}" --clobber
+            echo "Uploaded assets to existing release $TAG."
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "cytube-cli $TAG" \
+              --generate-notes
+            echo "Created release $TAG."
+          fi
+          gh release view "$TAG" --json assets --jq '.assets[] | "\(.name)\t\(.size)"'

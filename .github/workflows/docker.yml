@@ -3,7 +3,9 @@ name: Docker
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["v*", "V*"]
+  release:
+    types: [published]
   pull_request:
     branches: [main]
 
@@ -19,6 +21,32 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || github.sha }}
+
+      - name: Determine version from tag
+        id: ver
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ "$EVENT_NAME" = "release" ]; then
+            tag="$RELEASE_TAG"
+          elif [ "$EVENT_NAME" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          fi
+          version=""
+          if [[ "$tag" =~ ^[vV]([0-9].*)$ ]]; then
+            version="${BASH_REMATCH[1]}"
+          fi
+          echo "tag=$tag version=$version"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@v3
 
       - name: Build local image for smoke test
@@ -52,8 +80,8 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{version}},value=${{ steps.ver.outputs.version }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ steps.ver.outputs.version }}
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Push image to GHCR
@@ -65,3 +93,40 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
+
+      - name: Tag published releases that have no version image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          IMAGE: ghcr.io/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE,,}"
+          git fetch --tags origin
+          gh api "repos/$GH_REPO/releases" --paginate --jq '.[] | select(.draft | not) | .tag_name' > release-tags.txt
+          while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            if [[ ! "$tag" =~ ^[vV]([0-9]+)\.([0-9]+)(\..*)?$ ]]; then
+              echo "skip $tag: not a version tag"
+              continue
+            fi
+            version="${tag:1}"
+            minor="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            if docker buildx imagetools inspect "$image:$version" >/dev/null 2>&1; then
+              echo "$tag: $image:$version already published"
+              continue
+            fi
+            sha=$(git rev-parse "refs/tags/${tag}^{commit}")
+            echo "$tag: publishing $image:$version (and :$minor) from $sha"
+            dir=$(mktemp -d)
+            git worktree add --detach "$dir" "$sha"
+            tags=(-t "$image:$version")
+            # Only move the minor tag if no newer release shares it.
+            newer=$(git tag -l | grep -E "^[vV]${minor//./\.}\." | sed 's/^[vV]//' | sort -V | tail -n1 || true)
+            if [ "$newer" = "$version" ]; then
+              tags+=(-t "$image:$minor")
+            fi
+            docker buildx build --push "${tags[@]}" "$dir"
+            git worktree remove --force "$dir"
+          done < release-tags.txt
