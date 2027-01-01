@@ -1,6 +1,5 @@
 """Unit tests for cytube_cli — auth, colors, commands, and server resolution."""
 
-import io
 import os
 import subprocess
 import sys
@@ -11,8 +10,8 @@ import pytest
 
 import cytube_cli
 
-
 # ── Version ─────────────────────────────────────────────────────
+
 
 def test_version():
     assert cytube_cli.__version__ == "0.1.0"
@@ -29,6 +28,7 @@ def test_cli_version_flag():
 
 
 # ── Colors ──────────────────────────────────────────────────────
+
 
 class TestColors:
     def test_name_color_deterministic(self):
@@ -111,6 +111,7 @@ class TestColors:
 
 # ── Auth ────────────────────────────────────────────────────────
 
+
 class TestAuth:
     def test_resolve_credentials_cli_args(self, monkeypatch):
         """CLI args take highest priority."""
@@ -183,9 +184,7 @@ class TestAuth:
         """read_creds_file parses ~/.cytube_creds."""
         creds = tmp_path / ".cytube_creds"
         creds.write_text("bob\nsecret\n")
-        monkeypatch.setattr(
-            "cytube_cli.auth.os.path.expanduser", lambda p: str(creds)
-        )
+        monkeypatch.setattr("cytube_cli.auth.os.path.expanduser", lambda p: str(creds))
         from cytube_cli.auth import read_creds_file
 
         u, p = read_creds_file()
@@ -194,6 +193,7 @@ class TestAuth:
 
 
 # ── Server resolution ───────────────────────────────────────────
+
 
 class TestServerResolution:
     def test_resolve_server_invalid_channel(self):
@@ -246,6 +246,7 @@ class TestServerResolution:
 
 # ── ChatClient commands ─────────────────────────────────────────
 
+
 class TestChatClientCommands:
     """Test command handling in ChatClient without real network."""
 
@@ -262,7 +263,7 @@ class TestChatClientCommands:
         return c
 
     def test_quit_command(self, client):
-        """ /quit should set running=False and disconnect."""
+        """/quit should set running=False and disconnect."""
         client.sio.disconnect = MagicMock()
         client.running = True
 
@@ -272,7 +273,7 @@ class TestChatClientCommands:
         client.sio.disconnect.assert_called_once()
 
     def test_slash_exit_is_quit(self, client):
-        """ /exit should be an alias for /quit."""
+        """/exit should be an alias for /quit."""
         client.sio.disconnect = MagicMock()
         client.running = True
 
@@ -282,14 +283,14 @@ class TestChatClientCommands:
         client.sio.disconnect.assert_called_once()
 
     def test_names_command_empty(self, client, capsys):
-        """ /names with no users shows placeholder message."""
+        """/names with no users shows placeholder message."""
         client._users = set()
         client._handle_command("/names")
         captured = capsys.readouterr()
         assert "No user list available" in captured.out
 
     def test_names_command_with_users(self, client, capsys):
-        """ /names shows sorted user list."""
+        """/names shows sorted user list."""
         client._users = {"Bob", "Alice", "Charlie"}
         client._handle_command("/names")
         captured = capsys.readouterr()
@@ -330,7 +331,7 @@ class TestChatClientCommands:
         assert "Failed to send" in captured.out
 
     def test_login_command_not_connected(self, client, capsys):
-        """ /login while connected prints a hint."""
+        """/login while connected prints a hint."""
         client._handle_command("/login")
         captured = capsys.readouterr()
         assert "Already connected" in captured.out
@@ -380,6 +381,7 @@ class TestChatClientCommands:
 
 # ── Logging ─────────────────────────────────────────────────────
 
+
 class TestLogging:
     def test_log_file_created(self, tmp_path, capsys):
         from cytube_cli.client import ChatClient
@@ -419,6 +421,7 @@ class TestLogging:
 
 # ── Reconnect behavior ──────────────────────────────────────────
 
+
 class TestReconnect:
     def test_reconnect_flag_default(self):
         from cytube_cli.client import ChatClient
@@ -440,6 +443,7 @@ class TestReconnect:
 
 # ── CLI ─────────────────────────────────────────────────────────
 
+
 def test_cli_help():
     result = subprocess.run(
         [sys.executable, "-m", "cytube_cli", "--help"],
@@ -453,6 +457,7 @@ def test_cli_help():
 
 
 # ── Import sanity ───────────────────────────────────────────────
+
 
 def test_import():
     import cytube_cli

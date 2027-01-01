@@ -1,12 +1,12 @@
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.11.0
+    rev: v0.17.8
     hooks:
       - id: ruff-format
       - id: ruff
         args: [--fix]
   - repo: https://github.com/RobertCraigie/pyright-python
-    rev: v1.1.395
+    rev: v1.1.414
     hooks:
       - id: pyright
         args: [--level=error]
