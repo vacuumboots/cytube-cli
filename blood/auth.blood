@@ -1,0 +1,224 @@
+namespace cytube_cli;
+
+/// Parse KEY=VALUE pairs from a .env file's text (pure).
+pub fn parse_dotenv(content: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [];
+    let lines = content.lines();
+    let i: u64 = 0;
+    while i < lines.len() {
+        let line = lines[i].trim().clone();
+        if !line.is_empty() && !line.starts_with("#") {
+            let eq_opt: Option<u64> = try line.find("=");
+            match eq_opt {
+                .Some(eq_pos) => {
+                    let key = line[0..eq_pos].trim().clone();
+                    let val = line[eq_pos + 1..line.len()].trim().clone();
+                    if val.len() >= 2 {
+                        let first = val.byte(0);
+                        let last = val.byte(val.len() - 1);
+                        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+                            val = val[1..val.len() - 1].clone();
+                        }
+                    }
+                    if !key.is_empty() {
+                        out.push((move key, move val));
+                    }
+                }
+                .None => {}
+            }
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Parse ~/.cytube_creds content (username on line 1, password on line 2, ignoring blanks/#).
+pub fn parse_creds_content(content: str) -> (Option<str>, Option<str>) {
+    let non_empty: Vec<str> = [];
+    let lines = content.lines();
+    let i: u64 = 0;
+    while i < lines.len() {
+        let ln = lines[i].trim().clone();
+        if !ln.is_empty() && !ln.starts_with("#") {
+            non_empty.push(move ln);
+        }
+        i = i + 1;
+    }
+    if non_empty.len() >= 2 {
+        (Option.Some(non_empty[0].clone()), Option.Some(non_empty[1].clone()))
+    } else if non_empty.len() == 1 {
+        (Option.Some(non_empty[0].clone()), Option.None)
+    } else {
+        (Option.None, Option.None)
+    }
+}
+
+/// Pure credential resolution: CLI args > env vars > .env > ~/.cytube_creds.
+/// Returns (username, password, optional_warning).
+pub fn resolve_credentials_pure(
+    cli_user: Option<str>,
+    cli_pass: Option<str>,
+    env_user: Option<str>,
+    env_pass: Option<str>,
+    creds_user: Option<str>,
+    creds_pass: Option<str>,
+) -> (Option<str>, Option<str>, Option<str>) {
+    let warn: Option<str> = Option.None;
+    let eff_pass = cli_pass.clone();
+    if cli_user.is_none() && eff_pass.is_some() {
+        warn = Option.Some("Warning: --password requires --login; password ignored");
+        eff_pass = Option.None;
+    }
+    match cli_user {
+        .Some(u) => {
+            let pw = match eff_pass {
+                .Some(p) => Option.Some(p.clone()),
+                .None => match env_pass {
+                    .Some(p) => Option.Some(p.clone()),
+                    .None => creds_pass.clone(),
+                },
+            };
+            (Option.Some(u.clone()), pw, warn)
+        }
+        .None => match env_user {
+            .Some(u) => (Option.Some(u.clone()), env_pass.clone(), warn),
+            .None => (creds_user.clone(), creds_pass.clone(), warn),
+        },
+    }
+}
+
+/// Extract CSRF token from HTML: name="_csrf" value="...".
+pub fn extract_csrf(html: str) -> Option<str> {
+    let marker = "name=\"_csrf\" value=\"";
+    let start_opt: Option<u64> = try html.find(marker);
+    match start_opt {
+        .None => Option.None,
+        .Some(pos) => {
+            let val_start = pos + marker.len();
+            let end_opt: Option<u64> = try html.find_from("\"", val_start);
+            match end_opt {
+                .None => Option.None,
+                .Some(end_pos) => {
+                    if end_pos > val_start {
+                        Option.Some(html[val_start..end_pos].clone())
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract the value of the auth=... cookie from Set-Cookie header values.
+pub fn extract_auth_cookie(set_cookies: [str]) -> Option<str> {
+    let i: u64 = 0;
+    while i < set_cookies.len() {
+        let header = set_cookies[i];
+        let trimmed = header.trim();
+        if trimmed.starts_with("auth=") {
+            let rest = trimmed[5..trimmed.len()].clone();
+            let semi: Option<u64> = try rest.find(";");
+            let val = match semi {
+                .Some(idx) => rest[0..idx].clone(),
+                .None => rest,
+            };
+            if !val.is_empty() {
+                return Option.Some(val);
+            }
+        }
+        i = i + 1;
+    }
+    Option.None
+}
+
+fn form_encode_component(s: str) -> str {
+    let raw = std.bytes.of_str(s);
+    let bytes = raw.view_of();
+    let hex_digits = "0123456789ABCDEF";
+    let out = std.bytes.Bytes.with_capacity(bytes.len());
+    let i: u64 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let unreserved = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8;
+        if unreserved {
+            out.push_byte(b);
+        } else if b == 32u8 {
+            out.push_byte(43u8); // '+'
+        } else {
+            out.push_byte(37u8); // '%'
+            out.push_byte(hex_digits.byte((b >> 4u8).to_u64()));
+            out.push_byte(hex_digits.byte((b & 0x0fu8).to_u64()));
+        }
+        i = i + 1;
+    }
+    try { out.to_str()? } catch { _ => { "" } }
+}
+
+/// Log into cytu.be via HTTP POST /login and return the auth cookie value if present.
+pub fn cytube_http_login(username: str, password: str, server: str) -> Option<str> needs { http.Client } {
+    let clean_server = if server.ends_with("/") {
+        server[0..server.len() - 1].clone()
+    } else {
+        server.clone()
+    };
+    let login_url = "${clean_server}/login";
+    let get_req = try {
+        http.ClientRequest.get(login_url.clone())
+            .with_header("Origin", clean_server.clone())?
+            .with_header("Referer", "${clean_server}/")?
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+    } catch { _ => {
+        return Option.None;
+    } };
+    let get_resp = try { http.Client.execute(get_req)? } catch { _ => {
+        return Option.None;
+    } };
+    let html = try { get_resp.text()? } catch { _ => {
+        return Option.None;
+    } };
+    let csrf = match extract_csrf(html) {
+        .Some(tok) => tok,
+        .None => return Option.None,
+    };
+
+    let get_cookies = get_resp.headers.get_all("set-cookie");
+    let cookie_pairs: Vec<str> = [];
+    let ci: u64 = 0;
+    while ci < get_cookies.len() {
+        let raw_c = get_cookies[ci].trim().clone();
+        let semi_c: Option<u64> = try raw_c.find(";");
+        let pair = match semi_c {
+            .Some(idx) => raw_c[0..idx].clone(),
+            .None => raw_c,
+        };
+        if !pair.is_empty() {
+            cookie_pairs.push(move pair);
+        }
+        ci = ci + 1;
+    }
+    let cookie_hdr = std.text.join(cookie_pairs, "; ");
+
+    let body = "_csrf=${form_encode_component(csrf)}&name=${form_encode_component(username)}&password=${form_encode_component(password)}&remember=on";
+    let post_req = try {
+        http.ClientRequest.post(login_url)
+            .with_header("Origin", clean_server)?
+            .with_header("Referer", "${server}/login")?
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(body)
+            .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+    } catch { _ => {
+        return Option.None;
+    } };
+    if !cookie_hdr.is_empty() {
+        post_req = try { post_req.with_header("Cookie", cookie_hdr)? } catch { _ => { return Option.None } };
+    }
+    let post_resp = try { http.Client.execute(post_req)? } catch { _ => {
+        return Option.None;
+    } };
+    let set_cookies = post_resp.headers.get_all("set-cookie");
+    extract_auth_cookie(set_cookies.view_of())
+}
