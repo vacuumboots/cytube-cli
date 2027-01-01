@@ -1,0 +1,816 @@
+namespace cytube_cli;
+
+/// Parsed Engine.IO v4 packet.
+@derive(std.Eq, std.Show)
+pub enum EioPacket {
+    Open { sid: str, ping_interval_ms: u64, ping_timeout_ms: u64 },
+    Close,
+    Ping,
+    Pong,
+    Message(SioPacket),
+    Noop,
+    Unknown(str),
+}
+
+/// Parsed Socket.IO v4 packet (carried inside Engine.IO type '4').
+@derive(std.Eq, std.Show)
+pub enum SioPacket {
+    Connect(str),
+    Disconnect,
+    Event { name: str, payload: std.json.Value },
+    Other(str),
+}
+
+/// Decoded cytu.be chat event.
+@derive(std.Eq, std.Show)
+pub enum ChatEvent {
+    LoginOk(str),
+    LoginFail(str),
+    ChatMsg { username: str, msg: str, meta_class: str, time_ms: i64 },
+    UserCount(i64),
+    AddUser(str),
+    UserLeave(str),
+    SetMotd(str),
+    Kick(str),
+    NeedPassword,
+    SetUserList(Vec<str>),
+    ChangeMedia { title: str, seconds: i64 },
+    Playlist(Vec<str>),
+    Pm { from: str, to: str, msg: str, time_ms: i64 },
+    EmoteList(Vec<str>),
+    Other(str),
+}
+
+/// Action returned by handling user input.
+@derive(std.Eq, std.Show)
+pub enum InputAction {
+    None,
+    SendChat(str),
+    SendPm { to: str, msg: str },
+    Search(str),
+    Quit,
+}
+
+pub const HISTORY_MAX: u64 = 500;
+
+pub fn encode_sio_connect() -> str {
+    "40"
+}
+
+pub fn encode_eio_pong() -> str {
+    "3"
+}
+
+fn json_escape_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2);
+    std.json.push_str(mut b, s);
+    try { b.to_str()? } catch { _ => { "\"\"" } }
+}
+
+pub fn encode_join_channel(channel: str) -> str {
+    "42[\"joinChannel\",{\"name\":${json_escape_str(channel)}}]"
+}
+
+pub fn encode_chat_msg(msg: str) -> str {
+    "42[\"chatMsg\",{\"msg\":${json_escape_str(msg)},\"meta\":{}}]"
+}
+
+pub fn encode_pm(to: str, msg: str) -> str {
+    "42[\"pm\",{\"to\":${json_escape_str(to)},\"msg\":${json_escape_str(msg)},\"meta\":{}}]"
+}
+
+pub fn format_duration(seconds: i64) -> str {
+    if seconds <= 0i64 {
+        return "live";
+    }
+    let hrs = seconds / 3600i64;
+    let mins = (seconds % 3600i64) / 60i64;
+    let secs = seconds % 60i64;
+    let s_pad = if secs < 10i64 { "0${std.text.show(secs)}" } else { std.text.show(secs) };
+    if hrs > 0i64 {
+        let m_pad = if mins < 10i64 { "0${std.text.show(mins)}" } else { std.text.show(mins) };
+        "${std.text.show(hrs)}:${m_pad}:${s_pad}"
+    } else {
+        "${std.text.show(mins)}:${s_pad}"
+    }
+}
+
+pub fn parse_eio_packet(raw: str) -> EioPacket {
+    if raw.is_empty() {
+        return EioPacket.Unknown("");
+    }
+    let kind = raw.byte(0);
+    let body = if raw.len() > 1 { raw[1..raw.len()].clone() } else { "" };
+    if kind == 48u8 { // '0' Open
+        let sid = "";
+        let ping_interval: u64 = 25_000;
+        let ping_timeout: u64 = 60_000;
+        let parsed_open: Option<std.json.Value> = try std.json.Value.parse(body);
+        match parsed_open {
+            .Some(v) => {
+                match v.get_view("sid") {
+                    .Some(s) => match s.as_str() { .Some(sv) => { sid = sv; }, .None => {} },
+                    .None => {}
+                }
+                match v.get_view("pingInterval") {
+                    .Some(p) => match p.as_u64() { .Some(pv) => { ping_interval = pv; }, .None => {} },
+                    .None => {}
+                }
+                match v.get_view("pingTimeout") {
+                    .Some(p) => match p.as_u64() { .Some(pv) => { ping_timeout = pv; }, .None => {} },
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        EioPacket.Open { sid: sid, ping_interval_ms: ping_interval, ping_timeout_ms: ping_timeout }
+    } else if kind == 49u8 { // '1' Close
+        EioPacket.Close
+    } else if kind == 50u8 { // '2' Ping
+        EioPacket.Ping
+    } else if kind == 51u8 { // '3' Pong
+        EioPacket.Pong
+    } else if kind == 52u8 { // '4' Message (Socket.IO)
+        EioPacket.Message(parse_sio_packet(body))
+    } else if kind == 54u8 { // '6' Noop
+        EioPacket.Noop
+    } else {
+        EioPacket.Unknown(raw.clone())
+    }
+}
+
+fn parse_sio_packet(body: str) -> SioPacket {
+    if body.is_empty() {
+        return SioPacket.Other("");
+    }
+    let kind = body.byte(0);
+    let rest = if body.len() > 1 { body[1..body.len()].clone() } else { "" };
+    if kind == 48u8 { // '0' CONNECT
+        SioPacket.Connect(rest)
+    } else if kind == 49u8 { // '1' DISCONNECT
+        SioPacket.Disconnect
+    } else if kind == 50u8 { // '2' EVENT
+        let json_part = if rest.starts_with("[") {
+            rest
+        } else {
+            let bracket_pos: Option<u64> = try rest.find("[");
+            match bracket_pos {
+                .Some(idx) => rest[idx..rest.len()].clone(),
+                .None => rest,
+            }
+        };
+        let parsed_ev: Option<std.json.Value> = try std.json.Value.parse(json_part);
+        match parsed_ev {
+            .Some(arr) => {
+                if arr.is_array() && arr.len() >= 1 {
+                    let ev_name = match arr.at_view(0) {
+                        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                        .None => "",
+                    };
+                    let payload = if arr.len() >= 2 {
+                        try { arr.at(1)? } catch { _ => { std.json.Value.Null } }
+                    } else {
+                        std.json.Value.Null
+                    };
+                    SioPacket.Event { name: ev_name, payload: payload }
+                } else {
+                    SioPacket.Other(body.clone())
+                }
+            }
+            .None => SioPacket.Other(body.clone()),
+        }
+    } else {
+        SioPacket.Other(body.clone())
+    }
+}
+
+pub fn decode_chat_event(name: str, payload: std.json.Value, default_time_ms: i64) -> ChatEvent {
+    if name == "login" {
+        let ok = match payload.get_view("success") {
+            .Some(v) => match v.as_bool() { .Some(b) => b, .None => false },
+            .None => false,
+        };
+        if ok {
+            let user = match payload.get_view("name") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            };
+            ChatEvent.LoginOk(user)
+        } else {
+            let is_guest = match payload.get_view("guest") {
+                .Some(v) => match v.as_bool() { .Some(b) => b, .None => true },
+                .None => true,
+            };
+            if !is_guest {
+                let err = match payload.get_view("error") {
+                    .Some(v) => match v.as_str() { .Some(s) => s, .None => "Login failed" },
+                    .None => "Login failed",
+                };
+                ChatEvent.LoginFail(err)
+            } else {
+                ChatEvent.Other("login:guest")
+            }
+        }
+    } else if name == "chatMsg" {
+        let username = match payload.get_view("username") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "???" },
+            .None => "???",
+        };
+        let raw_msg = match payload.get_view("msg") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        };
+        let meta_class = match payload.get_view("meta") {
+            .Some(meta) => match meta.get_view("addClass") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            },
+            .None => "",
+        };
+        let time_ms = match payload.get_view("time") {
+            .Some(v) => match v.as_i64() { .Some(t) => t, .None => default_time_ms },
+            .None => default_time_ms,
+        };
+        ChatEvent.ChatMsg {
+            username: username,
+            msg: strip_control(raw_msg),
+            meta_class: meta_class,
+            time_ms: time_ms,
+        }
+    } else if name == "usercount" {
+        let count = match payload.as_i64() { .Some(n) => n, .None => 0i64 };
+        ChatEvent.UserCount(count)
+    } else if name == "addUser" {
+        let user = match payload.get_view("name") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "???" },
+            .None => "???",
+        };
+        ChatEvent.AddUser(user)
+    } else if name == "userLeave" {
+        let user = match payload.get_view("name") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "???" },
+            .None => "???",
+        };
+        ChatEvent.UserLeave(user)
+    } else if name == "setMotd" {
+        let motd = match payload.as_str() { .Some(s) => s, .None => "" };
+        ChatEvent.SetMotd(motd)
+    } else if name == "kick" {
+        let reason = match payload.get_view("reason") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "no reason" },
+            .None => "no reason",
+        };
+        ChatEvent.Kick(reason)
+    } else if name == "needPassword" {
+        ChatEvent.NeedPassword
+    } else if name == "setUserList" || name == "userlist" {
+        let names: Vec<str> = [];
+        if payload.is_array() {
+            let i: u64 = 0;
+            while i < payload.len() {
+                match payload.at_view(i) {
+                    .Some(item) => {
+                        if item.is_str() {
+                            match item.as_str() { .Some(s) => { names.push(move s); }, .None => {} }
+                        } else if item.is_object() {
+                            match item.get_view("name") {
+                                .Some(nv) => match nv.as_str() { .Some(s) => { names.push(move s); }, .None => {} },
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+                i = i + 1;
+            }
+        } else if payload.is_object() {
+            match payload.get_view("users") {
+                .Some(arr) => {
+                    let i: u64 = 0;
+                    while i < arr.len() {
+                        match arr.at_view(i) {
+                            .Some(item) => match item.as_str() { .Some(s) => { names.push(move s); }, .None => {} },
+                            .None => {}
+                        }
+                        i = i + 1;
+                    }
+                }
+                .None => {}
+            }
+        }
+        ChatEvent.SetUserList(move names)
+    } else if name == "changeMedia" {
+        let title = match payload.get_view("title") {
+            .Some(v) => match v.as_str() { .Some(s) => strip_control(s), .None => "" },
+            .None => "",
+        };
+        let seconds = match payload.get_view("seconds") {
+            .Some(v) => match v.as_i64() { .Some(n) => n, .None => 0i64 },
+            .None => 0i64,
+        };
+        ChatEvent.ChangeMedia { title: title, seconds: seconds }
+    } else if name == "playlist" {
+        let items: Vec<str> = [];
+        if payload.is_array() {
+            let i: u64 = 0;
+            while i < payload.len() {
+                match payload.at_view(i) {
+                    .Some(entry) => {
+                        match entry.get_view("media") {
+                            .Some(media) => {
+                                let t = match media.get_view("title") {
+                                    .Some(tv) => match tv.as_str() { .Some(s) => strip_control(s), .None => "" },
+                                    .None => "",
+                                };
+                                let secs = match media.get_view("seconds") {
+                                    .Some(sv) => match sv.as_i64() { .Some(n) => n, .None => 0i64 },
+                                    .None => 0i64,
+                                };
+                                if !t.is_empty() {
+                                    items.push("${t} (${format_duration(secs)})");
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                i = i + 1;
+            }
+        }
+        ChatEvent.Playlist(items)
+    } else if name == "pm" {
+        let from = match payload.get_view("username") {
+            .Some(v) => match v.as_str() { .Some(s) => strip_control(s), .None => "???" },
+            .None => "???",
+        };
+        let to = match payload.get_view("to") {
+            .Some(v) => match v.as_str() { .Some(s) => strip_control(s), .None => "???" },
+            .None => "???",
+        };
+        let raw_msg = match payload.get_view("msg") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        };
+        let time_ms = match payload.get_view("time") {
+            .Some(v) => match v.as_i64() { .Some(t) => t, .None => default_time_ms },
+            .None => default_time_ms,
+        };
+        ChatEvent.Pm { from: from, to: to, msg: strip_control(raw_msg), time_ms: time_ms }
+    } else if name == "emoteList" {
+        let emotes: Vec<str> = [];
+        if payload.is_array() {
+            let i: u64 = 0;
+            while i < payload.len() {
+                match payload.at_view(i) {
+                    .Some(entry) => {
+                        match entry.get_view("name") {
+                            .Some(nv) => match nv.as_str() { .Some(s) => { emotes.push(strip_control(s)); }, .None => {} },
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                i = i + 1;
+            }
+        }
+        ChatEvent.EmoteList(emotes)
+    } else {
+        ChatEvent.Other(name.clone())
+    }
+}
+
+pub struct ChatState {
+    pub channel: str,
+    pub username: Option<str>,
+    pub hide_joins: bool,
+    pub hide_usercount: bool,
+    pub no_motd: bool,
+    pub logged_in: bool,
+    pub running: bool,
+    pub should_reconnect: bool,
+    pub users: Vec<str>,
+    pub history: Vec<str>,
+    pub now_playing: Option<str>,
+    pub playlist: Vec<str>,
+    pub emotes: Vec<str>,
+}
+
+pub fn ChatState.new(
+        channel: str,
+        username: Option<str>,
+        hide_joins: bool,
+        hide_usercount: bool,
+        no_motd: bool,
+    ) -> ChatState {
+        ChatState {
+            channel: channel.clone(),
+            username: username.clone(),
+            hide_joins: hide_joins,
+            hide_usercount: hide_usercount,
+            no_motd: no_motd,
+            logged_in: false,
+            running: true,
+            should_reconnect: true,
+            users: [],
+            history: [],
+            now_playing: Option.None,
+            playlist: [],
+            emotes: [],
+        }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+}
+
+/// Case-insensitive, boundary-aware @username mention check.
+pub fn is_mention(msg: str, username: str) -> bool {
+    if username.is_empty() || msg.is_empty() {
+        return false;
+    }
+    let haystack = msg.lower();
+    let needle = "@${username.lower()}";
+    let h_bytes_buf = std.bytes.of_str(haystack);
+    let h_bytes = h_bytes_buf.view_of();
+    let n_len = needle.len();
+    let search_from: u64 = 0;
+    while search_from < haystack.len() {
+        let found: Option<u64> = try haystack.find_from(needle, search_from);
+        match found {
+            .None => { return false; }
+            .Some(pos) => {
+                let before_ok = if pos == 0u64 { true } else { !is_ident_byte(h_bytes[pos - 1u64]) };
+                let after_pos = pos + n_len;
+                let after_ok = if after_pos >= h_bytes.len() { true } else { !is_ident_byte(h_bytes[after_pos]) };
+                if before_ok && after_ok {
+                    return true;
+                }
+                search_from = pos + 1u64;
+            }
+        }
+    }
+    false
+}
+
+/// Return true if an incoming chat message mentions the logged-in user (ignoring self-mentions).
+pub fn is_mention_for_user(self_user: Option<str>, sender: str, msg: str) -> bool {
+    match self_user {
+        .None => false,
+        .Some(me) => {
+            if sender.lower() == me.lower() {
+                false
+            } else {
+                is_mention(msg, me)
+            }
+        }
+    }
+}
+
+/// Record a plain-text line into the bounded in-session history buffer.
+pub fn record_history(mut state: ChatState, line: str) {
+    let plain = strip_control(line).trim().clone();
+    if plain.is_empty() {
+        return;
+    }
+    if state.history.len() >= HISTORY_MAX {
+        let trimmed: Vec<str> = [];
+        let i: u64 = 1;
+        while i < state.history.len() {
+            trimmed.push(state.history[i].clone());
+            i = i + 1;
+        }
+        state.history = trimmed;
+    }
+    state.history.push(move plain);
+}
+
+/// Case-insensitive substring search across lines.
+pub fn search_lines(lines: [str], query: str) -> Vec<str> {
+    let out: Vec<str> = [];
+    let q = query.trim().lower();
+    if q.is_empty() {
+        return out;
+    }
+    let i: u64 = 0;
+    while i < lines.len() {
+        if lines[i].lower().contains(q) {
+            out.push(lines[i].clone());
+        }
+        i = i + 1;
+    }
+    out
+}
+
+fn parse_small_u64(s: str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() { return Option.None; }
+    let raw = std.bytes.of_str(t);
+    let bytes = raw.view_of();
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48u8 || b > 57u8 { return Option.None; }
+        acc = acc * 10u64 + (b - 48u8).to_u64();
+        i = i + 1;
+    }
+    Option.Some(acc)
+}
+
+fn add_unique_user(mut users: Vec<str>, name: str) {
+    if !users.contains(name) {
+        users.push(name.clone());
+    }
+}
+
+fn remove_user(mut users: Vec<str>, name: str) {
+    let next: Vec<str> = [];
+    let i: u64 = 0;
+    while i < users.len() {
+        if users[i] != name {
+            next.push(users[i].clone());
+        }
+        i = i + 1;
+    }
+    users.clear();
+    let j: u64 = 0;
+    while j < next.len() {
+        users.push(next[j].clone());
+        j = j + 1;
+    }
+}
+
+/// Format a decoded ChatEvent into display line(s) and update state.
+pub fn apply_event(mut state: ChatState, ev: ChatEvent, ts_str: str) -> Option<str> {
+    match ev {
+        .LoginOk(name) => {
+            state.logged_in = true;
+            let disp = if name.is_empty() {
+                match state.username { .Some(u) => u.clone(), .None => "user" }
+            } else {
+                name
+            };
+            state.username = Option.Some(disp.clone());
+            Option.Some("${C_BGRN}✓ Logged in as ${disp}${C_R}")
+        }
+        .LoginFail(err) => {
+            Option.Some("${C_BRED}✗ Login: ${err}${C_R}")
+        }
+        .ChatMsg { username, msg, meta_class, time_ms: _ } => {
+            let nc = name_color(username);
+            let (prefix, suffix) = meta_fmt(meta_class);
+            let mentioned = is_mention_for_user(state.username.clone(), username.clone(), msg.clone());
+            let body_str = if mentioned { "${C_B}${C_BYEL}${msg}${C_R}" } else { msg };
+            if meta_class == "action" || meta_class == "emote" {
+                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R} ${body_str}")
+            } else {
+                Option.Some("${C_D}${ts_str}${C_R} ${prefix}${nc}${username}${C_R}${suffix}${C_R}: ${body_str}")
+            }
+        }
+        .UserCount(n) => {
+            if state.hide_usercount {
+                Option.None
+            } else {
+                Option.Some("${C_D}── ${std.text.show(n)} connected ──${C_R}")
+            }
+        }
+        .AddUser(name) => {
+            add_unique_user(mut state.users, name.clone());
+            if state.hide_joins {
+                Option.None
+            } else {
+                Option.Some("${C_D}→ ${C_GRN}${name}${C_D} joined${C_R}")
+            }
+        }
+        .UserLeave(name) => {
+            remove_user(mut state.users, name.clone());
+            if state.hide_joins {
+                Option.None
+            } else {
+                Option.Some("${C_D}← ${C_RED}${name}${C_D} left${C_R}")
+            }
+        }
+        .SetMotd(raw) => {
+            if state.no_motd {
+                return Option.None;
+            }
+            let text = strip_html(raw);
+            let lines = text.lines();
+            let first = "";
+            let i: u64 = 0;
+            while i < lines.len() {
+                let ln = lines[i].trim().clone();
+                if !ln.is_empty() {
+                    first = ln;
+                    break;
+                }
+                i = i + 1;
+            }
+            if first.is_empty() {
+                Option.None
+            } else {
+                let banner = if first.len() > 100 {
+                    let cut = first.floor_char_boundary(97);
+                    "${first[0..cut].clone()}..."
+                } else {
+                    first
+                };
+                Option.Some("${C_D}── ${banner} ──${C_R}")
+            }
+        }
+        .Kick(reason) => {
+            state.running = false;
+            state.should_reconnect = false;
+            Option.Some("${C_BRED}Kicked: ${reason}${C_R}")
+        }
+        .NeedPassword => {
+            state.running = false;
+            state.should_reconnect = false;
+            Option.Some("${C_BYEL}Channel requires a room password (room passwords are not yet supported)${C_R}")
+        }
+        .SetUserList(names) => {
+            state.users.clear();
+            let i: u64 = 0;
+            while i < names.len() {
+                add_unique_user(mut state.users, names[i].clone());
+                i = i + 1;
+            }
+            Option.None
+        }
+        .ChangeMedia { title, seconds } => {
+            if title.is_empty() {
+                state.now_playing = Option.None;
+                Option.None
+            } else {
+                let label = "${title} (${format_duration(seconds)})";
+                state.now_playing = Option.Some(label.clone());
+                Option.Some("${C_D}▶ Now playing: ${C_CYN}${label}${C_R}")
+            }
+        }
+        .Playlist(items) => {
+            state.playlist.clear();
+            let i: u64 = 0;
+            while i < items.len() {
+                state.playlist.push(items[i].clone());
+                i = i + 1;
+            }
+            Option.None
+        }
+        .Pm { from, to, msg, time_ms: _ } => {
+            let fc = name_color(from);
+            Option.Some("${C_D}${ts_str}${C_R} ${C_BMAG}[PM ${fc}${from}${C_BMAG} → ${to}]${C_R} ${msg}")
+        }
+        .EmoteList(items) => {
+            state.emotes.clear();
+            let i: u64 = 0;
+            while i < items.len() {
+                state.emotes.push(items[i].clone());
+                i = i + 1;
+            }
+            Option.None
+        }
+        .Other(_) => Option.None,
+    }
+}
+
+/// Handle a line of user input (command or chat message).
+pub fn apply_input_line(mut state: ChatState, raw_line: str) -> (Option<str>, InputAction) {
+    let trimmed = raw_line.trim().clone();
+    if trimmed.is_empty() {
+        return (Option.None, InputAction.None);
+    }
+    if trimmed.starts_with("/") {
+        let sp_opt: Option<u64> = try trimmed.find(" ");
+        let cmd = match sp_opt {
+            .Some(sp) => std.text.ascii_lower_str(trimmed[0..sp].clone()),
+            .None => std.text.ascii_lower_str(trimmed.clone()),
+        };
+        if cmd == "/quit" || cmd == "/exit" {
+            state.should_reconnect = false;
+            state.running = false;
+            return (Option.Some("${C_D}Disconnecting...${C_R}"), InputAction.Quit);
+        } else if cmd == "/login" {
+            return (
+                Option.Some("${C_BYEL}Already connected. Use --login to authenticate at startup.${C_R}"),
+                InputAction.None,
+            );
+        } else if cmd == "/help" {
+            return (
+                Option.Some("${C_D}Commands: /quit, /names, /now, /playlist, /msg <user> <text>, /emotes, /history [N], /search <text>, /help${C_R}"),
+                InputAction.None,
+            );
+        } else if cmd == "/history" {
+            if state.history.is_empty() {
+                return (Option.Some("${C_D}No chat history yet${C_R}"), InputAction.None);
+            }
+            let count: u64 = 20;
+            if trimmed.len() > 8u64 {
+                match parse_small_u64(trimmed[8..trimmed.len()]) {
+                    .Some(n) => { if n > 0u64 { count = n; } }
+                    .None => {}
+                }
+            }
+            let total = state.history.len();
+            let start = if total > count { total - count } else { 0u64 };
+            let slice: Vec<str> = [];
+            slice.push("${C_D}── last ${std.text.show(total - start)} messages ──${C_R}");
+            let i = start;
+            while i < total {
+                slice.push(state.history[i].clone());
+                i = i + 1;
+            }
+            return (Option.Some(std.text.join(slice, "\n")), InputAction.None);
+        } else if cmd == "/search" {
+            let query = if trimmed.len() > 7u64 { trimmed[7..trimmed.len()].trim().clone() } else { "" };
+            if query.is_empty() {
+                return (Option.Some("${C_D}Usage: /search <text>${C_R}"), InputAction.None);
+            }
+            return (Option.None, InputAction.Search(query));
+        } else if cmd == "/now" {
+            match state.now_playing {
+                .Some(np) => { return (Option.Some("${C_CYN}▶ Now playing: ${np}${C_R}"), InputAction.None); }
+                .None => { return (Option.Some("${C_D}Nothing currently playing${C_R}"), InputAction.None); }
+            }
+        } else if cmd == "/playlist" {
+            if state.playlist.is_empty() {
+                return (Option.Some("${C_D}Playlist is empty${C_R}"), InputAction.None);
+            }
+            let max_items: u64 = 15;
+            let limit = if state.playlist.len() < max_items { state.playlist.len() } else { max_items };
+            let lines: Vec<str> = [];
+            lines.push("${C_D}── Playlist (${std.text.show(state.playlist.len())} items) ──${C_R}");
+            let i: u64 = 0;
+            while i < limit {
+                lines.push("  ${std.text.show(i + 1u64)}. ${state.playlist[i].clone()}");
+                i = i + 1;
+            }
+            if state.playlist.len() > max_items {
+                lines.push("${C_D}  ... and ${std.text.show(state.playlist.len() - max_items)} more${C_R}");
+            }
+            return (Option.Some(std.text.join(lines, "\n")), InputAction.None);
+        } else if cmd == "/emotes" {
+            if state.emotes.is_empty() {
+                return (Option.Some("${C_D}No room emotes loaded${C_R}"), InputAction.None);
+            }
+            let max_e: u64 = 40;
+            let limit = if state.emotes.len() < max_e { state.emotes.len() } else { max_e };
+            let subset: Vec<str> = [];
+            let i: u64 = 0;
+            while i < limit {
+                subset.push(state.emotes[i].clone());
+                i = i + 1;
+            }
+            let joined = std.text.join(subset, " ");
+            let extra = if state.emotes.len() > max_e { " (+${std.text.show(state.emotes.len() - max_e)} more)" } else { "" };
+            return (Option.Some("${C_D}Emotes (${std.text.show(state.emotes.len())}): ${joined}${extra}${C_R}"), InputAction.None);
+        } else if cmd == "/msg" || cmd == "/pm" {
+            let cmd_len = cmd.len();
+            let rest = if trimmed.len() > cmd_len { trimmed[cmd_len..trimmed.len()].trim().clone() } else { "" };
+            let sp_opt: Option<u64> = try rest.find(" ");
+            match sp_opt {
+                .None => {
+                    return (Option.Some("${C_D}Usage: /msg <username> <message>${C_R}"), InputAction.None);
+                }
+                .Some(sp) => {
+                    let target = rest[0..sp].trim().clone();
+                    let body = rest[sp + 1u64..rest.len()].trim().clone();
+                    if target.is_empty() || body.is_empty() {
+                        return (Option.Some("${C_D}Usage: /msg <username> <message>${C_R}"), InputAction.None);
+                    }
+                    if !state.logged_in {
+                        return (Option.Some("${C_BRED}Cannot send PM: not logged in. Use --login${C_R}"), InputAction.None);
+                    }
+                    return (Option.None, InputAction.SendPm { to: target, msg: body });
+                }
+            }
+        } else if cmd == "/names" {
+            if state.users.is_empty() {
+                return (Option.Some("${C_D}No user list available yet${C_R}"), InputAction.None);
+            } else {
+                let sorted: Vec<str> = [];
+                let i: u64 = 0;
+                while i < state.users.len() {
+                    sorted.push(state.users[i].clone());
+                    i = i + 1;
+                }
+                sorted.sort();
+                let joined = std.text.join(sorted, ", ");
+                return (
+                    Option.Some("${C_D}Users (${std.text.show(state.users.len())}): ${joined}${C_R}"),
+                    InputAction.None,
+                );
+            }
+        }
+    }
+    if !state.logged_in {
+        return (
+            Option.Some("${C_BRED}Cannot send: not logged in. Use --login${C_R}"),
+            InputAction.None,
+        );
+    }
+    (Option.None, InputAction.SendChat(trimmed))
+}

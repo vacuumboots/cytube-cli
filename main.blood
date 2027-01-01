@@ -1,0 +1,319 @@
+namespace cytube_cli;
+
+pub const VERSION: str = "0.2.0";
+
+pub struct CliArgs {
+    pub channel: str,
+    pub server: str,
+    pub login: Option<str>,
+    pub password: Option<str>,
+    pub hide_joins: bool,
+    pub hide_usercount: bool,
+    pub no_motd: bool,
+    pub log_file: Option<str>,
+    pub max_retries: u64,
+    pub require_auth: bool,
+    pub notify: bool,
+    pub bell: bool,
+    pub save_history: bool,
+    pub show_help: bool,
+    pub show_version: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub enum CliError {
+    MissingChannel,
+    MissingValue(str),
+    UnknownFlag(str),
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() { return Option.None; }
+    let raw = std.bytes.of_str(s);
+    let bytes = raw.view_of();
+    let acc: u64 = 0;
+    let i: u64 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 48u8 || b > 57u8 { return Option.None; }
+        acc = acc * 10u64 + (b - 48u8).to_u64();
+        i = i + 1;
+    }
+    Option.Some(acc)
+}
+
+pub fn parse_cli_args(args: [str]) -> CliArgs fails { CliError } {
+    let channel = "";
+    let server = "https://cytu.be";
+    let login: Option<str> = Option.None;
+    let password: Option<str> = Option.None;
+    let hide_joins = false;
+    let hide_usercount = false;
+    let no_motd = false;
+    let log_file: Option<str> = Option.None;
+    let max_retries: u64 = RECONNECT_MAX_RETRIES;
+    let require_auth = false;
+    let notify = false;
+    let bell = false;
+    let save_history = false;
+    let show_help = false;
+    let show_version = false;
+
+    let i: u64 = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-h" || a == "--help" {
+            show_help = true;
+        } else if a == "--version" || a == "-V" {
+            show_version = true;
+        } else if a == "--hide-joins" {
+            hide_joins = true;
+        } else if a == "--hide-usercount" {
+            hide_usercount = true;
+        } else if a == "--no-motd" {
+            no_motd = true;
+        } else if a == "--require-auth" {
+            require_auth = true;
+        } else if a == "--notify" {
+            notify = true;
+        } else if a == "--bell" {
+            bell = true;
+        } else if a == "--save-history" {
+            save_history = true;
+        } else if a == "--server" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--server"); }
+            i = i + 1;
+            server = args[i].clone();
+        } else if a == "--login" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--login"); }
+            i = i + 1;
+            login = Option.Some(args[i].clone());
+        } else if a == "--password" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--password"); }
+            i = i + 1;
+            password = Option.Some(args[i].clone());
+        } else if a == "--log" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--log"); }
+            i = i + 1;
+            log_file = Option.Some(args[i].clone());
+        } else if a == "--max-retries" {
+            if i + 1 >= args.len() { fail CliError.MissingValue("--max-retries"); }
+            i = i + 1;
+            let parsed_n = parse_u64_strict(args[i]);
+            match parsed_n {
+                .Some(n) => { max_retries = n; }
+                .None => { fail CliError.MissingValue("--max-retries (expected integer)"); }
+            }
+        } else if a.starts_with("-") {
+            fail CliError.UnknownFlag(a.clone());
+        } else if channel.is_empty() {
+            channel = a.clone();
+        }
+        i = i + 1;
+    }
+
+    if !show_help && !show_version && channel.is_empty() {
+        fail CliError.MissingChannel;
+    }
+
+    CliArgs {
+        channel: channel,
+        server: server,
+        login: login,
+        password: password,
+        hide_joins: hide_joins,
+        hide_usercount: hide_usercount,
+        no_motd: no_motd,
+        log_file: log_file,
+        max_retries: max_retries,
+        require_auth: require_auth,
+        notify: notify,
+        bell: bell,
+        save_history: save_history,
+        show_help: show_help,
+        show_version: show_version,
+    }
+}
+
+pub fn usage_text() -> str {
+    "usage: cytube-chat [-h] [--server SERVER] [--login LOGIN] [--password PASSWORD]
+                   [--hide-joins] [--hide-usercount] [--no-motd] [--version]
+                   [--log FILE]
+                   channel
+
+Cytu.be terminal chat client (Blood experimental port)
+
+positional arguments:
+  channel               Channel name (e.g. 420Grindhouse)
+
+options:
+  -h, --help            show this help message and exit
+  --server SERVER       Cytu.be frontend URL (default: https://cytu.be)
+  --login LOGIN         Cytu.be account username (for sending messages)
+  --password PASSWORD   Account password (or set CYTUBE_PASSWORD env var)
+  --hide-joins          Hide join/leave messages
+  --hide-usercount      Hide user count
+  --no-motd             Hide MOTD banner
+  --version             print version
+  --log FILE            Log all chat messages to a file
+  --max-retries N       Max reconnect attempts after disconnect (default: 5, 0 = unlimited)
+  --require-auth        Exit with error instead of falling back to guest mode if login fails
+  --notify              Desktop notification on @mention (falls back to terminal bell)
+  --bell                Ring terminal bell on @mention
+  --save-history        Save per-channel history to ~/.local/share/cytube-cli/<channel>.log
+"
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    if s.len() >= width {
+        return s.clone();
+    }
+    let b = std.bytes.Bytes.with_capacity(width);
+    b.push_str(s);
+    let rem = width - s.len();
+    let i: u64 = 0;
+    while i < rem {
+        b.push_byte(32u8);
+        i = i + 1;
+    }
+    b.to_str() ?? s.clone()
+}
+
+fn lookup_dotenv_key(pairs: [(str, str)], key: str) -> Option<str> {
+    let i: u64 = 0;
+    while i < pairs.len() {
+        let (k, v) = pairs[i];
+        if k == key {
+            return Option.Some(v.clone());
+        }
+        i = i + 1;
+    }
+    Option.None
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        tls.Unaudited,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let raw_args = std.os.args();
+        let parsed_res = try { parse_cli_args(raw_args.view_of())? };
+        let args = match parsed_res {
+            .Ok(a) => a,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(err)}");
+                std.sys.Stdio.eprintln(usage_text());
+                return 2u8;
+            }
+        };
+
+        if args.show_help {
+            let b = std.bytes.of_str(usage_text());
+            try { std.sys.Stdio.write_out(b.view_of())?; } catch { _ => {} }
+            return 0u8;
+        }
+        if args.show_version {
+            let msg = "cytube-cli ${VERSION} (blood)\n";
+            let b = std.bytes.of_str(msg);
+            try { std.sys.Stdio.write_out(b.view_of())?; } catch { _ => {} }
+            return 0u8;
+        }
+
+        // Load .env from cwd if present
+        let dotenv_opt: Option<str> = try std.sys.Fs.read_text(".env");
+        let dotenv_pairs: Vec<(str, str)> = match dotenv_opt {
+            .Some(content) => parse_dotenv(content),
+            .None => [],
+        };
+
+        let env_user = match std.sys.Env.var_non_empty("CYTUBE_USERNAME") {
+            .Some(v) => Option.Some(v),
+            .None => lookup_dotenv_key(dotenv_pairs.view_of(), "CYTUBE_USERNAME"),
+        };
+        let env_pass = match std.sys.Env.var_non_empty("CYTUBE_PASSWORD") {
+            .Some(v) => Option.Some(v),
+            .None => lookup_dotenv_key(dotenv_pairs.view_of(), "CYTUBE_PASSWORD"),
+        };
+
+        let (creds_user, creds_pass) = match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => {
+                let cred_path = std.path.join(home, ".cytube_creds");
+                let creds_opt: Option<str> = try std.sys.Fs.read_text(cred_path.clone());
+                match creds_opt {
+                    .Some(c) => {
+                        match check_creds_permissions(cred_path) {
+                            .Some(perm_warn) => { std.sys.Stdio.eprintln(perm_warn); }
+                            .None => {}
+                        }
+                        parse_creds_content(c)
+                    }
+                    .None => (Option.None<str>, Option.None<str>),
+                }
+            }
+            .None => (Option.None<str>, Option.None<str>),
+        };
+
+        let (login_user, login_pass, warn) = resolve_credentials_pure(
+            args.login,
+            args.password,
+            env_user,
+            env_pass,
+            creds_user,
+            creds_pass,
+        );
+        match warn {
+            .Some(w) => { std.sys.Stdio.eprintln(w); }
+            .None => {}
+        }
+
+        let backend_res = try { resolve_server(args.channel, args.server)? };
+        let backend = match backend_res {
+            .Ok(url) => url,
+            .Err(err) => {
+                let msg = "${C_BRED}Failed to resolve channel server: ${std.text.show(err)}${C_R}\n";
+                let b = std.bytes.of_str(msg);
+                try { std.sys.Stdio.write_out(b.view_of())?; } catch { _ => {} }
+                return 1u8;
+            }
+        };
+
+        let header = "${C_B}${C_CYN}╔══════════════════════════════════╗${C_R}\n${C_B}${C_CYN}║  cytu.be → ${pad_right(args.channel, 22)} ║${C_R}\n${C_B}${C_CYN}╚══════════════════════════════════╝${C_R}\n${C_D}backend: ${backend}${C_R}\n";
+        let hb = std.bytes.of_str(header);
+        try { std.sys.Stdio.write_out(hb.view_of())?; } catch { _ => {} }
+
+        let effective_log: Option<str> = match args.log_file {
+            .Some(p) => Option.Some(p),
+            .None => if args.save_history {
+                match std.sys.Env.var_non_empty("HOME") {
+                    .Some(home) => {
+                        let hist_dir = std.path.join(home, ".local/share/cytube-cli");
+                        try { std.sys.Fs.make_dir_all(hist_dir.clone())?; } catch { _ => {} }
+                        Option.Some(std.path.join(hist_dir, "${args.channel}.log"))
+                    }
+                    .None => Option.None,
+                }
+            } else {
+                Option.None
+            },
+        };
+
+        let opts = ClientOptions {
+            channel: args.channel,
+            server: args.server,
+            username: login_user,
+            password: login_pass,
+            hide_joins: args.hide_joins,
+            hide_usercount: args.hide_usercount,
+            no_motd: args.no_motd,
+            log_file: effective_log,
+            max_retries: args.max_retries,
+            require_auth: args.require_auth,
+            notify: args.notify,
+            bell: args.bell,
+        };
+        run_client(opts, backend)
+    }
+}
